@@ -42,29 +42,36 @@ verification emails and `sitemap.xml` are generated from it.
 
 ---
 
-## 4. Google Search Console
+## 4. Google Search Console for the existing Render URL
 
-1. Go to <https://search.google.com/search-console>.
-2. Add a **Domain** property for your domain and verify ownership with the DNS TXT record
-   Google provides.
-3. Submit the sitemap:
+1. Open <https://search.google.com/search-console> and use the Google account that requested
+   your verification file. Select **Add property → URL prefix**, and enter exactly
+   `https://seven0scholar-7cjc.onrender.com/`. Do not choose Domain verification or add DNS
+   records to Render's domain: you do not control its DNS. If the property is already verified,
+   select it instead of adding it again.
+2. If Google asks for ownership verification using an HTML file, the previously supplied file
+   is publicly available at
+   <https://seven0scholar-7cjc.onrender.com/googleea85c8724f1d2440.html>. It works only for
+   the Google account and file Google assigned. Choose HTML file verification and click
+   **Verify**; the file being reachable does not itself prove Google has verified the account.
+3. In **Sitemaps**, submit `https://seven0scholar-7cjc.onrender.com/sitemap.xml`.
+4. In **URL inspection**, enter `https://seven0scholar-7cjc.onrender.com/`. Check the indexed
+   status; use **Test live URL**, and if it is available, **Request indexing**. Check the page
+   indexing report for Google's actual reason if it is not indexed.
 
-   ```text
-   https://www.70scholar.com/sitemap.xml
-   ```
+The homepage has no `noindex` rule. `robots.txt` allows crawling and advertises the full
+sitemap URL. The sitemap and robots URL are generated from the configured site root
+(`APP_BASE_URL`, or Render's `RENDER_EXTERNAL_URL`); they never trust the request Host.
+Google may take days or weeks to crawl and does not guarantee indexing. The Search Console
+live test checks current availability; the indexed report may describe an older crawl. Free
+Render instances sleep after inactivity and can be slow to wake, which may cause intermittent
+fetch problems; inspect the live test and crawl reports. No custom domain is required merely
+to request indexing of this URL.
 
-4. Use **URL Inspection → Request Indexing** for the homepage.
-5. 70Scholar already serves:
-
-   ```text
-   /robots.txt
-   /sitemap.xml
-   ```
-
-   Both are generated from `APP_BASE_URL`, so keep that variable correct.
-
-Tips: add a clear page title/description per route, keep opportunity pages crawlable, and avoid
-indexing private routes such as `/dashboard`, `/workspace`, `/admin`, `/account`, `/messages`.
+Protected sections, including competitions and opportunities, require login; Google cannot
+crawl their contents while they remain private. Do not remove account gates or expose private
+records to make them indexable. If discovery is needed, create separately reviewed public
+summaries rather than weakening account or data protections.
 
 ---
 

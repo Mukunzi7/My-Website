@@ -37,7 +37,7 @@ UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", str(ROOT / "uploads")))
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 APP_NAME = "70Scholar"
-APP_VERSION = "v26-brevo-account-email"
+APP_VERSION = "v27-search-sitemap"
 # A small, static collection avoids third-party requests on every page view.
 # Text is the public-domain World English Bible Protestant edition, as published
 # by eBible.org; each passage retains a link to the original chapter and verse.
@@ -254,6 +254,25 @@ def require_valid_email_link_base() -> None:
     # Local development may use HTTP; real Render authentication links must not.
     if os.environ.get('RENDER', '').lower() == 'true' and not is_public_https_url(APP_BASE_URL):
         raise RuntimeError('A public HTTPS APP_BASE_URL is required for account emails.')
+
+
+def search_site_base_url() -> str:
+    """Use the configured site root, never the request Host, for search URLs."""
+    value = APP_BASE_URL.rstrip('/')
+    try:
+        if not value or any(ord(c) < 32 or c.isspace() for c in value) or any(c in value for c in ('?', '#', '\\')):
+            return ''
+        parsed = urlparse(value)
+        port = parsed.port  # Raises on malformed or out-of-range ports.
+        if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username is not None or
+                parsed.password is not None or parsed.path not in ('', '/') or parsed.netloc.endswith(':') or
+                (port is not None and port < 1)):
+            return ''
+        if os.environ.get('RENDER', '').lower() == 'true' and not is_public_https_url(value):
+            return ''
+        return value
+    except (TypeError, ValueError, UnicodeError):
+        return ''
 
 
 def e(value: Any) -> str:
@@ -1955,14 +1974,29 @@ class ScholarHandler(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(data)
     def send_json(self, payload, status=200):
         data=json.dumps(payload).encode(); self.send_response(status); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(data))); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Cache-Control","private, no-store"); self.end_headers(); self.wfile.write(data)
-    def send_plain(self, text, content_type="text/plain"):
-        data=text.encode(); self.send_response(200); self.send_header("Content-Type", content_type + "; charset=utf-8"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def send_plain(self, text, content_type="text/plain", *, status=200, head=False):
+        data=text.encode(); self.send_response(status); self.send_header("Content-Type", content_type + "; charset=utf-8"); self.send_header("Content-Length", str(len(data))); self.end_headers()
+        if not head: self.wfile.write(data)
+
     def build_sitemap(self):
-        host = self.headers.get("Host", "localhost:8080")
-        base = "https://" + host if "localhost" not in host and "127.0.0.1" not in host else "http://" + host
-        urls = ["/", "/signup", "/login"]
-        items = "".join([f"<url><loc>{base}{u}</loc></url>" for u in urls])
-        return "<?xml version='1.0' encoding='UTF-8'?><urlset xmlns='http://www.sitemaps.org/schemas/sitemap/0.9'>" + items + "</urlset>"
+        base = search_site_base_url()
+        if not base:
+            return ''
+        urls = ['/', '/signup', '/login']
+        items = ''.join(f'<url><loc>{e(base + path)}</loc></url>' for path in urls)
+        return "<?xml version='1.0' encoding='UTF-8'?><urlset xmlns='http://www.sitemaps.org/schemas/sitemap/0.9'>" + items + '</urlset>'
+
+    def serve_robots(self, *, head=False):
+        base = search_site_base_url()
+        # Google requires the sitemap location here to be a fully qualified URL.
+        sitemap = f'Sitemap: {base}/sitemap.xml\n' if base else ''
+        return self.send_plain('User-agent: *\nAllow: /\n' + sitemap, 'text/plain', head=head)
+
+    def serve_sitemap(self, *, head=False):
+        sitemap = self.build_sitemap()
+        if not sitemap:
+            return self.send_plain('Sitemap URL configuration is unavailable.', status=503, head=head)
+        return self.send_plain(sitemap, 'application/xml', head=head)
     def redirect(self, loc, headers=None):
         self.send_response(303); self.send_header("Location", loc)
         for k,v in (headers or {}).items(): self.send_header(k,v)
@@ -2017,6 +2051,8 @@ class ScholarHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         parsed=urlparse(self.path); path=parsed.path
         if path == GOOGLE_VERIFICATION_PATH: return self.serve_google_verification(head=True)
+        if path == '/robots.txt': return self.serve_robots(head=True)
+        if path == '/sitemap.xml': return self.serve_sitemap(head=True)
         if path == '/favicon.ico': return self.serve_static('/static/favicon.ico', head=True)
         if path.startswith('/static/'): return self.serve_static(path, head=True)
         if path == '/slide-image': return self.serve_slide_image(parse_qs(parsed.query), head=True)
@@ -2032,8 +2068,8 @@ class ScholarHandler(BaseHTTPRequestHandler):
         # cookie or database availability.
         if path == GOOGLE_VERIFICATION_PATH: return self.serve_google_verification()
         user=self.current_user()
-        if path == "/robots.txt": return self.send_plain("User-agent: *\nAllow: /\nSitemap: /sitemap.xml\n", "text/plain")
-        if path == "/sitemap.xml": return self.send_plain(self.build_sitemap(), "application/xml")
+        if path == "/robots.txt": return self.serve_robots()
+        if path == "/sitemap.xml": return self.serve_sitemap()
         if path == "/version": return self.send_plain(f"70Scholar {APP_VERSION} - privacy, owner review and funding", "text/plain")
         if path.startswith("/static/"): return self.serve_static(path)
         if path == "/favicon.ico": return self.serve_static('/static/favicon.ico')
