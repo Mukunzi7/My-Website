@@ -75,7 +75,12 @@ class SearchHTTPTests(unittest.TestCase):
         locs = [el.text for el in ET.fromstring(body).findall('{http://www.sitemaps.org/schemas/sitemap/0.9}url/{http://www.sitemaps.org/schemas/sitemap/0.9}loc')]
         self.assertEqual(locs, ['https://seven0scholar-7cjc.onrender.com/',
                                 'https://seven0scholar-7cjc.onrender.com/signup',
-                                'https://seven0scholar-7cjc.onrender.com/login'])
+                                'https://seven0scholar-7cjc.onrender.com/login',
+                                'https://seven0scholar-7cjc.onrender.com/guides',
+                                'https://seven0scholar-7cjc.onrender.com/guides/scholarships',
+                                'https://seven0scholar-7cjc.onrender.com/guides/competitions',
+                                'https://seven0scholar-7cjc.onrender.com/guides/applications',
+                                'https://seven0scholar-7cjc.onrender.com/trust'])
         self.assertNotIn('attacker.invalid', body)
         for path, expected_type, expected_body in [('/robots.txt', 'text/plain', robots),
                                                    ('/sitemap.xml', 'application/xml', body)]:

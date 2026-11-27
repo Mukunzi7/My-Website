@@ -1,4 +1,4 @@
-# 70Scholar v20 feature guide
+# 70Scholar v28 feature guide
 
 ## Discovery and homepage
 
@@ -8,14 +8,43 @@
   70Scholar. The owner can add or remove any slideshow photo under **Admin → Slideshow photos**.
   New images appear first; the empty slideshow is hidden. The old cursor-following
   descriptions are removed.
-- The long-scroll homepage retains the rotating slideshow but removes the seven-photo static
-  gallery and the old headline. Program details and official links are accessible only after
-  an authorized sign-in. The public teaser does not expose them.
+- The long-scroll homepage retains its headline and rotating slideshow but removes the
+  seven-photo static gallery. Listing and programme details are accessible only after an
+  authorized sign-in; the public teaser does not expose them. Slideshow pictures load as
+  needed, and rotation pauses offscreen and for reduced-motion preferences.
 - Featured programmes, searchable opportunities, pre-university courses, exam tracks,
   bookmarks, helpline and profile/avatar remain. Deadlines must be checked on official sites.
 - Community members can submit an opportunity manually or by link; the owner reviews it.
   Link previews reject non-public addresses and pin each outbound connection to a checked IP,
   including redirects. A host firewall is still recommended.
+- `/guides` and its three student guides are public, as is `/trust`. The public sitemap
+  lists these pages alongside the homepage, signup and login; it excludes private areas.
+  The homepage has a descriptive title and social-sharing image. Search engines and social
+  apps decide independently when to refresh their results or previews; ranking is not guaranteed.
+
+## Listings, reviews and private planning
+
+- Opportunities and competitions remain separate and require sign-in. Search can filter
+  country, education level and listed deadline. Country/level filters match listing text,
+  including some common level synonyms, not a student's actual eligibility. A future listed
+  date is not proof that applications are open.
+- In **Admin → Content → Check listing dates**, the owner can open the current organiser
+  source, update its URL, deadline and summary, choose its status at that time, and confirm
+  the check. Only then is a check time recorded. Existing entries have no invented check
+  date, and a changed URL or date invalidates the old review display. An old date is flagged
+  as past; a missing or ambiguous date is unconfirmed. Students must still verify current
+  dates, exact times, time zones, eligibility, costs and whether a source is official.
+- Existing saved bookmarks appear in **Dashboard → Application tracker** without copying or
+  deleting them. Each user can privately choose Saved, Preparing, Applied or Awaiting decision.
+  An optional reminder appears on the dashboard and tracker only while visiting the site
+  during the chosen window before a clear listed date (UTC). Reminders pause after applying,
+  when the owner last marked the listing closed, or when no single date is known. No emails,
+  texts, push notifications or guaranteed delivery are provided. Removing a saved item also
+  removes its tracker entry and reminder.
+- **Admin → Content → Student stories** publishes only owner-attested, genuine, anonymous
+  stories with permission, including required guardian consent for minors. Nothing is seeded
+  or fabricated. The owner must exclude identifying information; automatic checks cannot
+  detect every name or sensitive detail. Removing a story cannot recall copies already shared.
 
 ## Project submissions and review
 
@@ -33,7 +62,7 @@ reject unsafe material.
 
 ## Accounts and moderation
 
-Registration collects private name, email, phone and password; the account-type, career and
+Registration requires a private name, email and password; phone, account-type, career and
 education fields are optional. The owner sees private records in `/admin`; other users see
 pseudonymous project and message views. Email verification is real token-based; unconfigured
 or broken delivery never silently verifies a user. The owner may grant access separately.
@@ -56,9 +85,11 @@ settlement, escrow, fee split, or disbursement. See `PAYMENTS.md`.
 
 ## Upgrade and persistence
 
-The v19 slideshow migration seeds the former bundled photos once and retains owner removals
-across normal restarts as long as the SQLite database persists. Uploaded photos are stored
-in that database and are resized and stripped of metadata.
+The v19 slideshow migration seeds bundled photos once and retains owner removals across
+normal restarts while the configured database persists. Uploaded photos are resized and
+stripped of metadata; a configured private object bucket stores new uploads. The current
+Render deployment uses PostgreSQL and a private bucket; keep independent backups. The v28
+planning and review tables are additive and do not replace accounts or bookmarks.
 
 On first v18 startup, v17 public projects return to review, legacy messages are withheld,
 legacy `paid_demo` entries become unverified, and unproven email verification is cleared.

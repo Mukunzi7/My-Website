@@ -6,7 +6,7 @@ Install dependencies with: python3 -m pip install -r requirements.txt
 from __future__ import annotations
 import base64, hashlib, html, io, json, ipaddress, math, mimetypes, os, re, secrets, socket, sqlite3, ssl, sys, smtplib, threading, time, urllib.request, warnings, http.client, xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse, urlencode, urljoin
 
 import pg_compat
 import private_storage
+import growth_content
 
 DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,) + ((pg_compat.psycopg.IntegrityError,) if pg_compat.psycopg else ())
 DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
@@ -37,7 +38,7 @@ UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", str(ROOT / "uploads")))
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 APP_NAME = "70Scholar"
-APP_VERSION = "v27-search-sitemap"
+APP_VERSION = "v28-student-growth"
 # A small, static collection avoids third-party requests on every page view.
 # Text is the public-domain World English Bible Protestant edition, as published
 # by eBible.org; each passage retains a link to the original chapter and verse.
@@ -80,7 +81,7 @@ AUTO_SYNC_INTERVAL_SECONDS = 1800
 # Pages reachable without an account. Everything else requires sign-in.
 PUBLIC_GET_PATHS = {"/", "/login", "/signup", "/verify-email", "/forgot-password",
                     "/reset-password", "/robots.txt", "/sitemap.xml", "/version", "/slide-image", "/favicon.ico",
-                    GOOGLE_VERIFICATION_PATH}
+                    GOOGLE_VERIFICATION_PATH, *growth_content.PUBLIC_CONTENT_PATHS}
 PUBLIC_POST_PATHS = {"/login", "/signup", "/verify-email", "/forgot-password", "/reset-password"}
 ACCOUNT_TYPES = ["Student", "Parent / Guardian", "Teacher / Mentor", "Employer / Organisation", "Other"]
 FEATURED_PROGRAMS = [
@@ -636,6 +637,23 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS media_objects(storage_key TEXT PRIMARY KEY,owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,mime TEXT NOT NULL,data BLOB NOT NULL,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS cloud_object_links(kind TEXT NOT NULL,record_key TEXT NOT NULL,object_key TEXT NOT NULL UNIQUE,object_size INTEGER NOT NULL,PRIMARY KEY(kind,record_key));
         CREATE TABLE IF NOT EXISTS storage_cleanup_queue(object_key TEXT PRIMARY KEY,not_before TEXT NOT NULL);
+        -- Additive tables: never rewrite existing accounts, opportunities or saved items.
+        CREATE TABLE IF NOT EXISTS opportunity_checks(
+            opportunity_id INTEGER PRIMARY KEY REFERENCES opportunities(id) ON DELETE CASCADE,
+            checked_at TEXT NOT NULL, checked_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            availability TEXT NOT NULL CHECK (availability IN ('open','closed','unknown')),
+            deadline_snapshot TEXT NOT NULL, url_snapshot TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS application_tracker(
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            opportunity_id INTEGER NOT NULL REFERENCES opportunities(id) ON DELETE CASCADE,
+            status TEXT NOT NULL CHECK (status IN ('saved','preparing','applied','awaiting')),
+            reminder_days INTEGER NOT NULL DEFAULT 0 CHECK (reminder_days IN (0,1,3,7,14)),
+            updated_at TEXT NOT NULL, PRIMARY KEY(user_id,opportunity_id));
+        CREATE TABLE IF NOT EXISTS success_stories(
+            id TEXT PRIMARY KEY, story TEXT NOT NULL, created_at TEXT NOT NULL,
+            created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            consent_attested INTEGER NOT NULL CHECK (consent_attested=1),
+            verified_attested INTEGER NOT NULL CHECK (verified_attested=1));
         CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_unique ON users(lower(email));''')
         # Lightweight migrations for older local SQLite files.
         for col, ddl in {
@@ -691,9 +709,14 @@ def init_db() -> None:
                     (make_auto_description({"type":prog["type"],"title":prog["title"],"provider":prog["provider"],
                       "country":prog["country"],"level":prog["level"],"deadline":prog["deadline"],"summary":prog["summary"]}), cur.lastrowid))
         for prog in FEATURED_PROGRAMS:
-            conn.execute("UPDATE opportunities SET deadline=? WHERE source='featured_program' AND title=?", (prog['deadline'], prog['title']))
+            # Do not overwrite an owner's checked deadline at the next deploy.
+            conn.execute("UPDATE opportunities SET deadline=? WHERE source='featured_program' AND title=? "
+                         "AND NOT EXISTS (SELECT 1 FROM opportunity_checks c WHERE c.opportunity_id=opportunities.id)",
+                         (prog['deadline'], prog['title']))
             if prog['title'].startswith('Research Science Institute'):
-                conn.execute("UPDATE opportunities SET summary=? WHERE source='featured_program' AND title=?", (prog['summary'],prog['title']))
+                conn.execute("UPDATE opportunities SET summary=? WHERE source='featured_program' AND title=? "
+                             "AND NOT EXISTS (SELECT 1 FROM opportunity_checks c WHERE c.opportunity_id=opportunities.id)",
+                             (prog['summary'],prog['title']))
             updated=conn.execute("SELECT * FROM opportunities WHERE source='featured_program' AND title=?",(prog['title'],)).fetchone()
             if updated:
                 conn.execute('UPDATE opportunities SET auto_description=? WHERE id=?',(make_auto_description(updated),updated['id']))
@@ -1075,14 +1098,92 @@ def auto_sync_worker() -> None:
         except Exception as ex:
             print("auto-sync error:", ex, file=sys.stderr)
 
-def deadline_badge(deadline: str) -> str:
+def listed_deadline_date(value: str) -> date | None:
+    """Read only unambiguous single dates; don't guess at seasons or multiple cycles.
+
+    A date alone never proves a listing is open. The deliberately narrow textual
+    form covers records such as '1 November 2026, 23:59 UTC (qualification)'.
+    Everything else remains unconfirmed until the owner checks it.
+    """
+    text = ' '.join(str(value or '').strip().split())
     try:
-        days = (datetime.fromisoformat(deadline).date() - datetime.now(timezone.utc).date()).days
-        if days < 0: return "Closed / verify"
-        if days == 0: return "Due today"
-        if days <= 30: return f"{days} days left"
-        return datetime.fromisoformat(deadline).strftime("%d %b %Y")
-    except Exception: return "Verify deadline"
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
+            return date.fromisoformat(text)
+        m = re.fullmatch(r'(\d{1,2}) ([A-Za-z]+) (\d{4})(?:,?\s+\d{1,2}:\d{2}\s+(?:UTC|GMT))?(?:\s+\([A-Za-z -]{1,40}\))?', text, re.I)
+        if m:
+            months = {name.lower(): i for i, name in enumerate(
+                ('January','February','March','April','May','June','July','August','September','October','November','December'), 1)}
+            if m.group(2).lower() in months:
+                return date(int(m.group(3)), months[m.group(2).lower()], int(m.group(1)))
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def deadline_mentions_closed(value: str) -> bool:
+    """Report an explicit closed/past-cycle note, not an inferred live status."""
+    text = str(value or '')
+    if re.search(r'\b(?:not|never)\s+(?:yet\s+)?(?:closed|ended|passed)\b', text, re.I):
+        return False
+    return bool(re.search(r'\b(?:closed|ended|passed)\b', text, re.I))
+
+
+def deadline_badge(deadline: str, today: date | None = None) -> str:
+    listed = listed_deadline_date(deadline)
+    if not listed:
+        return 'Closed or past cycle noted — verify' if deadline_mentions_closed(deadline) else 'Date unconfirmed — verify'
+    days = (listed - (today or datetime.now(timezone.utc).date())).days
+    if days < 0: return 'Past listed date — verify'
+    if days == 0: return 'Listed date is today — verify time'
+    if days <= 30: return f'Listed date in {days} days — verify'
+    return f'Listed date: {listed.strftime("%d %b %Y")} — verify'
+
+
+def _row_value(item, key, default=None):
+    try: return item[key]
+    except (KeyError, IndexError, TypeError): return default
+
+
+def current_listing_review(item):
+    """Use a review only while its exact deadline and link still match."""
+    checked = _row_value(item, 'review_checked_at', '') or ''
+    status = _row_value(item, 'review_availability', '') or ''
+    if (checked and status in ('open', 'closed', 'unknown') and
+        _row_value(item, 'review_deadline_snapshot') == item['deadline'] and
+        _row_value(item, 'review_url_snapshot') == item['url']):
+        return checked, status
+    return '', 'unknown'
+
+
+def listing_review_note(item):
+    checked, status = current_listing_review(item)
+    if not checked:
+        return 'No owner check recorded for this date and link. Verify the current cycle and details with the official organiser.'
+    try:
+        when = datetime.fromisoformat(checked).astimezone(timezone.utc).strftime('%d %b %Y, %H:%M UTC')
+    except (ValueError, TypeError):
+        return 'The recorded check date is unavailable. Verify the current details with the official organiser.'
+    state = {'open': 'applications were marked open at that check',
+             'closed': 'applications were marked closed at that check',
+             'unknown': 'application status was unconfirmed at that check'}[status]
+    return f'Last checked by the owner: {when}; {state}. Dates and status may change—verify with the organiser.'
+
+
+def listing_badge(item, today: date | None = None):
+    _, status = current_listing_review(item)
+    if status == 'closed': return 'Marked closed at last check — verify'
+    return deadline_badge(item['deadline'], today)
+
+
+def deadline_matches(item, choice: str, today: date | None = None) -> bool:
+    if choice not in ('upcoming', 'next30', 'past', 'unspecified'): return True
+    listed = listed_deadline_date(item['deadline'])
+    _, status = current_listing_review(item)
+    days = (listed - (today or datetime.now(timezone.utc).date())).days if listed else None
+    if choice == 'unspecified': return listed is None
+    if choice == 'past': return status == 'closed' or deadline_mentions_closed(item['deadline']) or (days is not None and days < 0)
+    if days is None or status == 'closed' or days < 0: return False
+    return choice == 'upcoming' or days <= 30
 
 def flash(message: str, kind: str = "info") -> str:
     return f"<div class='flash {e(kind)}'>{e(message)}</div>" if message else ""
@@ -1091,8 +1192,32 @@ def brand_logo() -> str:
     return f"""<img class="logo-img" src="/static/images/seven-scholars-mark.jpg?v={APP_VERSION}" alt="" width="68" height="68"><span class='logo-text'><span class='logo-first'>70</span><span class='logo-last'>Scholar</span></span>"""
 
 
-def page_shell(title: str, body: str, user: sqlite3.Row | None = None, active: str = "") -> str:
+def page_shell(title: str, body: str, user: sqlite3.Row | None = None, active: str = "", *,
+               description: str = '', public_path: str = '') -> str:
     logo = brand_logo()
+    full_title = f'{title} — {APP_NAME}'
+    description = description or f'{APP_NAME} helps students discover opportunities, showcase projects, connect with sponsors, and build what comes next.'
+    # Only public editorial pages get canonical and social metadata. The root is
+    # validated configuration, never a request Host or a user's personal URL.
+    base = search_site_base_url()
+    social_meta = ''
+    if base and public_path in ('/', *growth_content.PUBLIC_CONTENT_PATHS):
+        canonical = base + public_path
+        preview = base + '/static/images/social-preview.jpg'
+        social_meta = (f'<link rel="canonical" href="{e(canonical)}">'
+                       f'<meta property="og:type" content="website">'
+                       f'<meta property="og:site_name" content="{e(APP_NAME)}">'
+                       f'<meta property="og:title" content="{e(full_title)}">'
+                       f'<meta property="og:description" content="{e(description)}">'
+                       f'<meta property="og:url" content="{e(canonical)}">'
+                       f'<meta property="og:image" content="{e(preview)}">'
+                       f'<meta property="og:image:width" content="1200">'
+                       f'<meta property="og:image:height" content="630">'
+                       f'<meta property="og:image:alt" content="70Scholar emblem with a group at a school award event">'
+                       f'<meta name="twitter:card" content="summary_large_image">'
+                       f'<meta name="twitter:title" content="{e(full_title)}">'
+                       f'<meta name="twitter:description" content="{e(description)}">'
+                       f'<meta name="twitter:image" content="{e(preview)}">')
     phone_link = re.sub(r'[^0-9+]', '', HELPLINE_PHONE)
     compose_url = 'https://mail.google.com/mail/?' + urlencode({'view': 'cm', 'fs': '1', 'to': HELPLINE_EMAIL})
     email_app_url = 'mailto:' + quote(HELPLINE_EMAIL, safe='@.+-_')
@@ -1106,12 +1231,13 @@ def page_shell(title: str, body: str, user: sqlite3.Row | None = None, active: s
         nav_auth = f"""<a class="nav-link {'is-active' if active=='dashboard' else ''}" href="/dashboard">Dashboard</a><a class="nav-link {'is-active' if active=='workspace' else ''}" href="/workspace">Workspace</a><a class="nav-link {'is-active' if active=='messages' else ''}" href="/messages">Messages</a><a class="nav-link {'is-active' if active=='submit' else ''}" href="/submit">Add opportunity</a><a class="nav-link {'is-active' if active=='account' else ''}" href="/account">Account</a>{admin_link}{profile_link}<form class="logout-form" action="/logout" method="post"><input type="hidden" name="csrf" value="{e(user['csrf'])}"><button>Log out</button></form>"""
     else:
         nav_auth = "<a class='nav-link' href='/login'>Log in</a><a class='pill small' href='/signup'>Create account</a>"
-    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>{e(title)} — {APP_NAME}</title><meta name="description" content="{APP_NAME} helps students discover opportunities, showcase projects, connect with sponsors, and build what comes next."><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,wght@0,300;0,500;0,600;1,400;1,500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet"><link rel="icon" type="image/png" sizes="192x192" href="/static/favicon.png?v={APP_VERSION}"><link rel="shortcut icon" href="/favicon.ico?v={APP_VERSION}"><link rel="stylesheet" href="/static/styles.css?v={APP_VERSION}"></head><body><header class="site-header"><a href="/" class="logo">{logo}</a><nav class="top-nav" aria-label="Primary navigation"><a class="nav-link {'is-active' if active=='opportunities' else ''}" href="/opportunities">Opportunities</a><a class="nav-link {'is-active' if active=='competitions' else ''}" href="/competitions">Competitions</a><a class="nav-link {'is-active' if active=='courses' else ''}" href="/courses">Courses</a><a class="nav-link {'is-active' if active=='exams' else ''}" href="/exams">Exam prep</a><a class="nav-link {'is-active' if active=='programs' else ''}" href="/programs">Programs</a><a class="nav-link {'is-active' if active=='marketplace' else ''}" href="/marketplace">Marketplace</a>{nav_auth}</nav></header><main>{body}</main><footer class="footer"><div class="logo">{logo}</div><p>{APP_TAGLINE}</p>
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>{e(full_title)}</title><meta name="description" content="{e(description)}">{social_meta}<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,wght@0,300;0,500;0,600;1,400;1,500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet"><link rel="icon" type="image/png" sizes="192x192" href="/static/favicon.png?v={APP_VERSION}"><link rel="shortcut icon" href="/favicon.ico?v={APP_VERSION}"><link rel="stylesheet" href="/static/styles.css?v={APP_VERSION}"></head><body><header class="site-header"><a href="/" class="logo">{logo}</a><nav class="top-nav" aria-label="Primary navigation"><a class="nav-link {'is-active' if active=='opportunities' else ''}" href="/opportunities">Opportunities</a><a class="nav-link {'is-active' if active=='competitions' else ''}" href="/competitions">Competitions</a><a class="nav-link {'is-active' if active=='courses' else ''}" href="/courses">Courses</a><a class="nav-link {'is-active' if active=='exams' else ''}" href="/exams">Exam prep</a><a class="nav-link {'is-active' if active=='programs' else ''}" href="/programs">Programs</a><a class="nav-link {'is-active' if active=='guides' else ''}" href="/guides">Student guides</a><a class="nav-link {'is-active' if active=='marketplace' else ''}" href="/marketplace">Marketplace</a>{nav_auth}</nav><span class="mobile-nav-hint">Swipe the menu for more →</span></header><main>{body}</main><footer class="footer"><div class="logo">{logo}</div><p>{APP_TAGLINE}</p>
     <div class="helpline"><span class="helpline-label">Need help?</span>
       <div class="helpline-contacts">
         <a class="helpline-phone" href="tel:{e(phone_link)}"><svg class="contact-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7l.3 1.8a2 2 0 0 1-.6 1.8L7.5 8.6a16 16 0 0 0 7.9 7.9l1.3-1.3a2 2 0 0 1 1.8-.6l1.8.3a2 2 0 0 1 1.7 2z"/></svg> {e(HELPLINE_PHONE)}</a>
         <div class="helpline-email-row"><a class="helpline-email" href="{e(compose_url)}" target="_blank" rel="noopener noreferrer" aria-label="Write an email to {e(HELPLINE_EMAIL)} in Gmail"><svg class="contact-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg> {e(HELPLINE_EMAIL)}</a><a class="helpline-email-app" href="{e(email_app_url)}">Use email app</a></div>
       </div></div>
+    <p class="footer-links"><a href="/guides">Student guides</a> <span aria-hidden="true">·</span> <a href="/trust">Privacy &amp; trust</a></p>
     <p class="copyright">© {datetime.now(timezone.utc).year} {COMPANY_NAME}. All rights reserved.</p></footer><script src="/static/app.js?v={APP_VERSION}"></script></body></html>"""
 
 
@@ -1147,6 +1273,17 @@ def render_daily_verse(at: datetime | None = None) -> str:
     </section>'''
 
 
+def render_public_stories() -> str:
+    """Display only owner-attested stories, without account names or contact details."""
+    with db() as conn:
+        rows = conn.execute("SELECT story,created_at FROM success_stories WHERE consent_attested=1 AND verified_attested=1 ORDER BY created_at DESC,id DESC LIMIT 20").fetchall()
+        names = _registered_names(conn) if rows else []
+    if not rows:
+        return '<p class="empty">No student stories have been shared yet.</p>'
+    cards = ''.join(f'<blockquote class="success-story"><p>{e(redact_public_text(row["story"], names)).replace(chr(10), "<br>")}</p><footer>70Scholar community member</footer></blockquote>' for row in rows)
+    return f'<div class="success-stories">{cards}</div>'
+
+
 def render_home(user):
     with db() as conn:
         stats = {
@@ -1154,12 +1291,13 @@ def render_home(user):
             "projects": conn.execute("SELECT COUNT(*) c FROM projects WHERE status='public'").fetchone()["c"],
             "pledged": conn.execute("SELECT COALESCE(SUM(amount),0) c FROM pledges WHERE status='paid_confirmed'").fetchone()["c"],
         }
-    story_section = f'''<section class="story-section"><div class="story-inner"><p class="eyebrow eyebrow-dark">The story 70Scholar is building</p><h2>A path for the student who almost gave up searching.</h2><p>70Scholar was created for students who keep asking, "Where are the scholarships, internships, competitions, sponsors, and people who will believe in my project?" The goal is to make answers easier to find, applications easier to prepare, and student projects easier to support.</p><p>As more students use 70Scholar, this section will grow into a verified wall of wins: scholarships found, internships applied for, jobs reached, sponsors connected, and projects funded. We will share successes only when students confirm them — because trust matters.</p><div class="impact-stats"><div><strong>{stats['opportunities']}</strong><span>opportunities and competitions listed</span></div><div><strong>{stats['projects']}</strong><span>student projects published</span></div><div><strong>{money(stats['pledged'])}</strong><span>owner-confirmed support</span></div></div></div></section>'''
-    hero_section = f'''<section class="hero" id="hero"><img class="hero-background" src="/static/images/hero-school-group.jpg?v={APP_VERSION}" alt="Students and educators together at a school award event" width="1600" height="1066" fetchpriority="high"><div class="hero-content"><img class="hero-logo" src="/static/images/seven-scholars-mark.jpg?v={APP_VERSION}" alt="Seven Scholars logo" width="720" height="720"><p class="eyebrow">Matched to your level. Built to launch.</p><h1>There's a version of your future<br>still waiting to be found.</h1><p class="subhead">70Scholar finds scholarships, internships, grants, and competitions built for where you stand — then gives you a secure workspace to build the projects that get you noticed, funded, or sold.</p><div class="hero-actions"><a href="/opportunities" class="cta-primary">See real open opportunities <span class="arrow">→</span></a><a href="/marketplace" class="cta-secondary">Fund or buy student projects</a></div><p class="hero-micro">Real listings, refreshed from trusted opportunity feeds.</p></div><div class="scroll-hint" aria-hidden="true"><span></span></div></section>'''
-    gap_section = '''<section class="gap-section"><p class="eyebrow eyebrow-dark">Why most students miss out</p><p class="gap-statement">Most scholarships don't go unclaimed because nobody qualified. They go unclaimed because the right student never found them — or found them too late to build something strong.</p></section>'''
-    journey_section = '''<section class="journey-section" id="journey"><div class="journey-header"><p class="eyebrow">The path across</p><h2>Discover. Build. Launch. Fund.</h2></div><div class="journey-path"><div class="journey-step"><span class="step-number">01</span><h3>Discover</h3><p>Browse real openings and save the ones that fit your country, field, deadline, and level.</p></div><div class="journey-step"><span class="step-number">02</span><h3>Build</h3><p>Keep drafts, pitch text, links, files, and project details in your private account so unfinished work stays safe.</p></div><div class="journey-step"><span class="step-number">03</span><h3>Launch</h3><p>Publish a project to the marketplace, attach a demo or release file, and invite buyers, donors, mentors, or funders.</p></div></div></section>'''
-    opportunities_section = '''<section class="opportunities-section"><div class="opp-header"><p class="eyebrow eyebrow-dark">What's waiting on the other side</p><h2>Every door, sorted by which one actually opens for you.</h2></div><div class="opportunity-cards feature-cards"><div class="opp-card"><div class="icon-dot">🎓</div><h3>Scholarships</h3><p>Funding matched to your field, level, and country, with deadlines you can track.</p></div><div class="opp-card"><div class="icon-dot">💼</div><h3>Internships</h3><p>Roles sized for where you actually are in school, not five-year-experience traps.</p></div><div class="opp-card"><div class="icon-dot">💡</div><h3>Grants</h3><p>Funding to help students and young innovators develop their ideas.</p></div><a class="opp-card opp-card-link" href="/competitions"><div class="icon-dot">🏆</div><h3>Competitions</h3><p>Explore international competitions, olympiads and other contests.</p></a></div></section>'''
-    workspace_section = '''<section class="workspace-section"><div class="workspace-inner"><div class="workspace-visual" aria-hidden="true"><div class="ws-card c1"></div><div class="ws-card c2"></div><div class="ws-card c3"></div></div><div class="workspace-copy"><p class="eyebrow">Where the work actually happens</p><h2>Not just a plan. A place to build it.</h2><p>Create an account, save unfinished project drafts, upload a release file, and later publish the project for funding or sale. Funders can pledge support, buyers can contact makers, and students can continue from where they stopped.</p></div></div></section>'''
+    story_section = f'''<section class="story-section"><div class="story-inner"><p class="eyebrow eyebrow-dark">The story 70Scholar is building</p><h2>A path for the student who almost gave up searching.</h2><p>70Scholar was created for students who keep asking, "Where are the scholarships, internships, competitions, sponsors, and people who will believe in my project?" The goal is to make answers easier to find, applications easier to prepare, and student projects easier to support.</p><p>We share student experiences only when the owner has checked them and has permission to publish them. We do not guarantee an award or funding.</p><div class="impact-stats"><div><strong>{stats['opportunities']}</strong><span>opportunities and competitions listed</span></div><div><strong>{stats['projects']}</strong><span>student projects published</span></div><div><strong>{money(stats['pledged'])}</strong><span>owner-confirmed support</span></div></div></div></section>'''
+    success_section = f'''<section class="success-section"><div class="resources-inner"><p class="eyebrow eyebrow-dark">Shared with permission</p><h2>Student stories.</h2><p>We share experiences only when the owner has checked them and has permission.</p>{render_public_stories()}<a class="resource-all" href="/trust#student-stories">Privacy, review and trust <span aria-hidden="true">→</span></a></div></section>'''
+    hero_section = f'''<section class="hero" id="hero"><img class="hero-background" src="/static/images/hero-school-group.jpg?v={APP_VERSION}" alt="Students and educators together at a school award event" width="1600" height="1066" fetchpriority="high"><div class="hero-content"><img class="hero-logo" src="/static/images/seven-scholars-mark.jpg?v={APP_VERSION}" alt="Seven Scholars logo" width="720" height="720"><p class="eyebrow">Discover. Prepare. Build.</p><h1>There's a version of your future<br>still waiting to be found.</h1><p class="subhead">Explore scholarships, internships, grants and competitions — and use your private workspace to develop projects and seek support.</p><div class="hero-actions"><a href="/opportunities" class="cta-primary">Explore opportunities <span class="arrow">→</span></a><a href="/marketplace" class="cta-secondary">Explore student projects</a></div><p class="hero-micro">Always confirm current dates and eligibility with the official organiser.</p></div><div class="scroll-hint" aria-hidden="true"><span></span></div></section>'''
+    gap_section = '''<section class="gap-section"><p class="eyebrow eyebrow-dark">Why most students miss out</p><p class="gap-statement">A promising opportunity is easier to pursue when you find it early, understand the requirements and have time to prepare.</p></section>'''
+    journey_section = '''<section class="journey-section" id="journey"><div class="journey-header"><p class="eyebrow">The path across</p><h2>Discover. Build. Launch. Fund.</h2></div><div class="journey-path"><div class="journey-step"><span class="step-number">01</span><h3>Discover</h3><p>Browse listings, save those that interest you, and check the organiser's current requirements.</p></div><div class="journey-step"><span class="step-number">02</span><h3>Build</h3><p>Keep drafts, pitch text, links, files, and project details in your private account so unfinished work stays safe.</p></div><div class="journey-step"><span class="step-number">03</span><h3>Launch</h3><p>Submit a project and its files for owner review; once approved, supporters can explore it in the marketplace.</p></div></div></section>'''
+    opportunities_section = '''<section class="opportunities-section"><div class="opp-header"><p class="eyebrow eyebrow-dark">What's waiting on the other side</p><h2>Find opportunities to explore and check your fit.</h2></div><div class="opportunity-cards feature-cards"><div class="opp-card"><div class="icon-dot">🎓</div><h3>Scholarships</h3><p>Explore funding listings and filter by country, education level and listed dates.</p></div><div class="opp-card"><div class="icon-dot">💼</div><h3>Internships</h3><p>Explore internship listings and check the organiser's experience and eligibility requirements.</p></div><div class="opp-card"><div class="icon-dot">💡</div><h3>Grants</h3><p>Funding to help students and young innovators develop their ideas.</p></div><a class="opp-card opp-card-link" href="/competitions"><div class="icon-dot">🏆</div><h3>Competitions</h3><p>Explore international competitions, olympiads and other contests.</p></a></div></section>'''
+    workspace_section = '''<section class="workspace-section"><div class="workspace-inner"><div class="workspace-visual" aria-hidden="true"><div class="ws-card c1"></div><div class="ws-card c2"></div><div class="ws-card c3"></div></div><div class="workspace-copy"><p class="eyebrow">Where the work actually happens</p><h2>Not just a plan. A place to build it.</h2><p>Create an account, save project drafts and upload files. Submit your work for owner review before it appears in the marketplace. When the owner has configured a payment link, supporters can request to contribute; funding is not guaranteed.</p></div></div></section>'''
     final_cta_section = '''<section class="final-cta" id="final-cta"><h2>Cross over.</h2><p>Somewhere on the other side, there's a deadline that hasn't found you yet. Better to be early.</p><a href="/signup" class="cta-primary">Create your free workspace <span class="arrow">→</span></a></section>'''
     programs_section = """<section class="programs-section"><div class="programs-inner">
       <p class="eyebrow">Explore programmes</p><h2>Find a programme for your next step.</h2>
@@ -1168,8 +1306,11 @@ def render_home(user):
       </div></section>"""
     body = (hero_section + render_daily_verse() + render_typewriter() + journey_section + opportunities_section
             + programs_section + gap_section + render_slideshow()
-            + workspace_section + story_section + render_extra_features(stats["opportunities"]) + final_cta_section)
-    return page_shell("Future waiting to be found", body, user)
+            + workspace_section + story_section + growth_content.render_home_resources() + success_section
+            + render_extra_features(stats["opportunities"]) + final_cta_section)
+    return page_shell('Scholarships, Competitions & Student Projects', body, user,
+                      description='Discover scholarships, international competitions and practical student guides with 70Scholar. Build projects and explore support after signing in.',
+                      public_path='/')
 
 SLIDESHOW_PHOTOS = [
     ("ilead-students.jpg", "Students standing together outside their school"),
@@ -1252,8 +1393,14 @@ def render_slideshow() -> str:
         caption = photo['caption'].strip()
         alt = caption or 'Slideshow photograph'
         figcaption = f'<figcaption>{e(caption)}</figcaption>' if caption else ''
-        slides.append(f'<figure class="slide {"is-active" if i == 0 else ""}" data-index="{i}">'
-                      f'<img src="{e(slide_image_url(photo))}" alt="{e(alt)}" loading="{"eager" if i == 0 else "lazy"}" decoding="async">'
+        url = slide_image_url(photo)
+        # Keep the first photo available without JavaScript; defer all other
+        # photographs until they are needed instead of downloading the full
+        # owner-controlled slideshow at once on a mobile connection.
+        img_src = url if i == 0 else 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs='
+        deferred = '' if i == 0 else f' data-src="{e(url)}"'
+        slides.append(f'<figure class="slide {"is-active" if i == 0 else ""}" data-index="{i}" aria-hidden="{"false" if i == 0 else "true"}">'
+                      f'<img src="{e(img_src)}"{deferred} alt="{e(alt)}" loading="lazy" decoding="async">'
                       f'{figcaption}</figure>')
     dots = "".join(f'<button class="slide-dot {"is-active" if i == 0 else ""}" data-go="{i}" aria-label="Show photo {i+1}"></button>' for i in range(len(photos)))
     return f"""<section class="slideshow-section" id="gallery">
@@ -1281,10 +1428,10 @@ def render_extra_features(opportunity_count: int) -> str:
       <div class="feature-grid">
         <a class="feature-tile" href="/opportunities"><span class="feature-icon">🔎</span><h3>Opportunity finder</h3><p>Search by country, level, field and deadline. Save what fits.</p></a>
         <a class="feature-tile" href="/competitions"><span class="feature-icon">🏆</span><h3>Competitions</h3><p>Explore international competitions, olympiads and hackathons.</p></a>
-        <a class="feature-tile" href="/courses"><span class="feature-icon">📚</span><h3>Pre-university courses</h3><p>Close the gap before you apply with short, focused courses.</p></a>
+        <a class="feature-tile" href="/courses"><span class="feature-icon">📚</span><h3>Pre-university courses</h3><p>Explore course topics to help plan your preparation.</p></a>
         <a class="feature-tile" href="/exams"><span class="feature-icon">📝</span><h3>Exam preparation</h3><p>Practice plans for the tests that unlock university offers.</p></a>
         <a class="feature-tile" href="/submit"><span class="feature-icon">➕</span><h3>Community submissions</h3><p>Add a scholarship or competition and help other students find it.</p></a>
-        <a class="feature-tile" href="/marketplace"><span class="feature-icon">🚀</span><h3>Project marketplace</h3><p>Show your build, find sponsors, and get funded.</p></a>
+        <a class="feature-tile" href="/marketplace"><span class="feature-icon">🚀</span><h3>Project marketplace</h3><p>Submit a project for review and seek support.</p></a>
         <a class="feature-tile" href="/signup"><span class="feature-icon">🔐</span><h3>Your private workspace</h3><p>Drafts, uploads, saved listings and messages in one place.</p></a>
       </div></div></section>
     <section class="trust-section"><div class="trust-inner">
@@ -1294,8 +1441,8 @@ def render_extra_features(opportunity_count: int) -> str:
       <div class="trust-stat"><strong data-count="{len(EXAM_PREP)}">{len(EXAM_PREP)}</strong><span>exam prep tracks</span></div>
     </div></section>
     <section class="faq-section"><div class="faq-inner"><p class="eyebrow eyebrow-dark">Good to know</p><h2>Questions students ask us.</h2>
-      <details class="faq-item"><summary>Do I need an account to see opportunities?</summary><p>Yes. Create a free account or log in to browse opportunities, courses, exam prep, the marketplace and your workspace. The homepage stays open to everyone.</p></details>
-      <details class="faq-item"><summary>Are the courses and exam prep free?</summary><p>Joining a course or exam track is free. It saves your place so study materials and practice plans can be added to your dashboard.</p></details>
+      <details class="faq-item"><summary>Do I need an account to see opportunities?</summary><p>Yes. Create a free account or log in to browse opportunities, courses, exam prep, the marketplace and your workspace. The homepage, student guides and trust information are open to everyone.</p></details>
+      <details class="faq-item"><summary>Are the courses and exam prep free?</summary><p>Joining a course or exam track is free and records your interest. The pages currently show topic outlines rather than full lessons or practice materials.</p></details>
       <details class="faq-item"><summary>Can I add an opportunity?</summary><p>Yes. Use “Add opportunity” after signing in. Your submission stays private until the admin approves it.</p></details>
       <details class="faq-item"><summary>How does project funding work?</summary><p>When the owner configures a payment link, supporters can use it to pay the owner. The owner reviews payment records and separately decides whether and how to support project creators. A link visit alone does not confirm a payment.</p></details>
       <details class="faq-item"><summary>Are projects reviewed?</summary><p>Yes. New projects and later changes are reviewed by the owner before they appear in the marketplace.</p></details>
@@ -1343,20 +1490,27 @@ def render_exams(user, msg: str = ""):
     return page_shell("Exam preparation", body, user, "exams")
 
 def render_programs(user):
-    def program_cards(programs):
+    # The featured view and the main catalogue share the same checked dates.
+    # Never continue showing a removed listing solely from a hard-coded seed.
+    with db() as conn:
+        rows = conn.execute("""SELECT o.*,c.checked_at AS review_checked_at,c.availability AS review_availability,
+            c.deadline_snapshot AS review_deadline_snapshot,c.url_snapshot AS review_url_snapshot
+            FROM opportunities o LEFT JOIN opportunity_checks c ON c.opportunity_id=o.id""").fetchall()
+    by_title = {r['title']: r for r in rows}
+    programs = [by_title[pr['title']] for pr in FEATURED_PROGRAMS if pr['title'] in by_title]
+    def program_cards(items):
         return "".join(
             hover_card(
                 f"""<article class="course-card program-card"><span class="tag">{e(pr['type'])}</span>
                 <h3>{e(pr['title'])}</h3><p class="provider">{e(pr['provider'])} · {e(pr['country'])}</p>
-                <p class="deadline">{e(deadline_badge(pr['deadline']))}</p><p>{e(pr['summary'])}</p>
-                <p class="provider">{e(pr['level'])}</p>
-                <a class="cta-primary slim" href="{e(pr['url'])}" target="_blank" rel="noopener noreferrer">Official page ↗</a></article>""",
-                f"{pr['title']} by {pr['provider']}. {pr['summary']} Eligible: {pr['level']}. Location: {pr['country']}. Deadline: {pr['deadline']}. Always confirm on the official page.",
-                "course-wrap") for pr in programs)
-    bootcamp_cards = program_cards(SUMMER_BOOTCAMPS)
-    other_cards = program_cards([pr for pr in FEATURED_PROGRAMS if pr['type'] != 'Summer bootcamp'])
+                <p class="deadline">{e(listing_badge(pr))}</p><p class="listing-review">{e(listing_review_note(pr))}</p><p>{e(pr['summary'])}</p>
+                <p class="provider">{e(pr['level'])} · Listed deadline: {e(pr['deadline'])}</p>
+                <a class="cta-primary slim" href="{e(anchor_url(pr['url']))}" target="_blank" rel="noopener noreferrer">Source page ↗</a></article>""",
+                '', "course-wrap") for pr in items)
+    bootcamp_cards = program_cards([pr for pr in programs if pr['type'] == 'Summer bootcamp'])
+    other_cards = program_cards([pr for pr in programs if pr['type'] != 'Summer bootcamp'])
     body = f"""<section class="page-hero compact"><p class="eyebrow">Featured programmes</p>
-      <h1>Summer bootcamps and more.</h1><p>Discover {len(FEATURED_PROGRAMS)} programmes, including learning experiences in Rwanda and across Africa. Check each organiser's official page for current dates, eligibility and costs.</p></section>
+      <h1>Summer bootcamps and more.</h1><p>Discover {len(programs)} programmes, including learning experiences in Rwanda and across Africa. Check each organiser's official page for current dates, eligibility and costs.</p></section>
       <section class="panel-section">
         <div class="program-group" id="summer-bootcamps"><div class="program-group-heading"><p class="eyebrow eyebrow-dark">Learn, lead, grow</p><h2>Summer bootcamps</h2>
           <p class="muted">Explore Isomo Academy and more. Some programmes are free, others charge fees; applications may be closed or not yet announced.</p></div>
@@ -1536,37 +1690,23 @@ def is_hackathon_listing(item) -> bool:
         re.search(r'\bhackathons?\b', item['title'] or '', re.I))
 
 
+def level_search_terms(value: str):
+    """Recognise common level wording without claiming individual eligibility."""
+    folded = value.strip().lower()
+    groups = (
+        (('secondary','high school','high-school','highschool'), ('secondary','high school','high-school','highschool')),
+        (('undergraduate','undergrad','bachelor','bachelors'), ('undergraduate','undergrad','bachelor')),
+        (("master's",'masters','master','postgraduate'), ('master','postgraduate')),
+        (('doctoral','doctorate','phd','ph.d'), ('doctoral','doctorate','phd','ph.d')),
+    )
+    return next((terms for aliases, terms in groups if folded in aliases), (folded,))
+
+
 def render_listings(user, query, competitions=False):
-    q = (query.get('q', [''])[0] or '').strip()
-    typ = (query.get('type', [''])[0] or '').strip()
-    params = []; where = ['1=1']
-    if q:
-        like = f'%{q.lower()}%'
-        where.append('(LOWER(title) LIKE ? OR LOWER(provider) LIKE ? OR LOWER(country) LIKE ? OR LOWER(level) LIKE ? OR LOWER(tags) LIKE ? OR LOWER(summary) LIKE ?)')
-        params += [like] * 6
-    # The competition filter is applied after classification, so legacy contest
-    # titles under Grant are not lost. Other opportunity type filters stay exact.
-    if typ and not competitions:
-        where.append('type=?'); params.append(typ)
-    with db() as conn:
-        rows = conn.execute(f"SELECT * FROM opportunities WHERE {' AND '.join(where)} ORDER BY deadline ASC", params).fetchall()
-        bookmarks = {r['opportunity_id'] for r in conn.execute('SELECT opportunity_id FROM bookmarks WHERE user_id=?', (user['id'],)).fetchall()} if user else set()
-    items = [item for item in rows if is_competition_listing(item) == competitions]
-    if competitions and typ.lower() in ('hackathon', 'hackathons'):
-        items = [item for item in items if is_hackathon_listing(item)]
-    elif competitions and typ.lower() in ('competition', 'competitions', 'contest', 'olympiad', 'tournament', 'challenge'):
-        items = [item for item in items if not is_hackathon_listing(item)]
-    cards = []
-    for item in items:
-        if user:
-            saved = item['id'] in bookmarks
-            save_button = f'''<form method="post" action="/bookmark" class="inline-form"><input type="hidden" name="csrf" value="{e(user['csrf'])}"><input type="hidden" name="opportunity_id" value="{item['id']}"><button class="ghost-button" type="submit">{'Saved ✓' if saved else 'Save'}</button></form>'''
-        else:
-            save_button = "<a class='ghost-button' href='/login'>Log in to save</a>"
-        display_type = item['type']
-        if competitions and (item['type'] or '').strip().lower() not in COMPETITION_TYPES:
-            display_type = 'Competition · ' + (item['type'] or 'Listing')
-        cards.append(f'''<article class="listing-card"><div class="listing-top"><span class="tag">{e(display_type)}</span><span class="deadline">{e(deadline_badge(item['deadline']))}</span></div><h3>{e(item['title'])}</h3><p class="provider">{e(item['provider'])} · {e(item['country'])}</p><p>{e(item['summary'])}</p><dl class="mini-meta"><div><dt>Level</dt><dd>{e(item['level'])}</dd></div><div><dt>Deadline</dt><dd>{e(item['deadline'])}</dd></div></dl><p class="source">Source: {e(item['source'])}</p><div class="card-actions"><a class="cta-primary slim" target="_blank" rel="noopener" href="{e(anchor_url(item['url']))}">Official page ↗</a>{save_button}</div></article>''')
+    def field(name, limit=120): return (query.get(name, [''])[0] or '').strip()[:limit]
+    q, typ = field('q'), field('type', 80)
+    country, level, deadline = field('country'), field('level'), field('deadline', 20)
+    if deadline not in ('upcoming', 'next30', 'past', 'unspecified'): deadline = ''
     def sel(value): return 'selected' if typ.lower() == value.lower() else ''
     if competitions:
         title, path, active = 'Competitions', '/competitions', 'competitions'
@@ -1584,9 +1724,51 @@ def render_listings(user, query, competitions=False):
         options = f'''<option value="">All types</option><option {sel('Scholarship')} value="Scholarship">Scholarships</option><option {sel('Internship')} value="Internship">Internships</option><option {sel('Grant')} value="Grant">Grants</option><option {sel('Summer bootcamp')} value="Summer bootcamp">Summer bootcamps</option><option {sel('Summer program')} value="Summer program">Summer programmes</option>'''
         placeholder = 'Search Rwanda, AI, climate, internship...'
         empty = 'No opportunities match your search.'
+    params, where = [], ['1=1']
+    if q:
+        like = f'%{q.lower()}%'
+        where.append('(LOWER(o.title) LIKE ? OR LOWER(o.provider) LIKE ? OR LOWER(o.country) LIKE ? OR LOWER(o.level) LIKE ? OR LOWER(o.tags) LIKE ? OR LOWER(o.summary) LIKE ?)')
+        params += [like] * 6
+    if country:
+        where.append('LOWER(o.country) LIKE ?'); params.append(f'%{country.lower()}%')
+    if level:
+        terms = level_search_terms(level)
+        where.append('(' + ' OR '.join('LOWER(o.level) LIKE ?' for _ in terms) + ')')
+        params.extend(f'%{term}%' for term in terms)
+    # Classify competitions after lookup so legacy contest grants stay together.
+    if typ and not competitions:
+        where.append('o.type=?'); params.append(typ)
+    with db() as conn:
+        rows = conn.execute(f"""SELECT o.*,c.checked_at AS review_checked_at,c.availability AS review_availability,
+            c.deadline_snapshot AS review_deadline_snapshot,c.url_snapshot AS review_url_snapshot
+            FROM opportunities o LEFT JOIN opportunity_checks c ON c.opportunity_id=o.id
+            WHERE {' AND '.join(where)} ORDER BY o.deadline ASC""", params).fetchall()
+        bookmarks = {r['opportunity_id'] for r in conn.execute('SELECT opportunity_id FROM bookmarks WHERE user_id=?', (user['id'],)).fetchall()} if user else set()
+    items = [item for item in rows if is_competition_listing(item) == competitions and deadline_matches(item, deadline)]
+    if competitions and typ.lower() in ('hackathon', 'hackathons'):
+        items = [item for item in items if is_hackathon_listing(item)]
+    elif competitions and typ.lower() in ('competition', 'competitions', 'contest', 'olympiad', 'tournament', 'challenge'):
+        items = [item for item in items if not is_hackathon_listing(item)]
+    return_query = urlencode({k: v for k, v in {'q': q, 'type': typ, 'country': country, 'level': level, 'deadline': deadline}.items() if v})
+    return_to = path + ('?' + return_query if return_query else '')
+    cards = []
+    for item in items:
+        if user:
+            saved = item['id'] in bookmarks
+            save_button = f'''<form method="post" action="/bookmark" class="inline-form"><input type="hidden" name="csrf" value="{e(user['csrf'])}"><input type="hidden" name="opportunity_id" value="{item['id']}"><input type="hidden" name="return_to" value="{e(return_to)}"><button class="ghost-button" type="submit" title="{'Remove from saved items and tracker' if saved else 'Save to your private tracker'}">{'Saved ✓' if saved else 'Save'}</button></form>'''
+        else:
+            save_button = "<a class='ghost-button' href='/login'>Log in to save</a>"
+        display_type = item['type']
+        if competitions and (item['type'] or '').strip().lower() not in COMPETITION_TYPES:
+            display_type = 'Competition · ' + (item['type'] or 'Listing')
+        source_label = 'Official source ↗' if current_listing_review(item)[0] else 'Source page ↗'
+        cards.append(f'''<article class="listing-card"><div class="listing-top"><span class="tag">{e(display_type)}</span><span class="deadline">{e(listing_badge(item))}</span></div><h3>{e(item['title'])}</h3><p class="provider">{e(item['provider'])} · {e(item['country'])}</p><p class="listing-review">{e(listing_review_note(item))}</p><p>{e(item['summary'])}</p><dl class="mini-meta"><div><dt>Level</dt><dd>{e(item['level'])}</dd></div><div><dt>Listed deadline</dt><dd>{e(item['deadline'])}</dd></div></dl><p class="source">Source: {e(item['source'])}</p><div class="card-actions"><a class="cta-primary slim" target="_blank" rel="noopener noreferrer" href="{e(anchor_url(item['url']))}">{source_label}</a>{save_button}</div></article>''')
+    deadline_options = ''.join(f'<option value="{value}" {"selected" if deadline == value else ""}>{label}</option>' for value, label in (
+        ('', 'All dates'), ('upcoming', 'Upcoming listed dates'), ('next30', 'Next 30 days'),
+        ('past', 'Past dates or closed cycles'), ('unspecified', 'No clear listed date')))
     cards_html = ''.join(cards) if cards else f'<p class="empty">{e(empty)} Try a different search.</p>'
     body = f'''<section class="page-hero compact"><p class="eyebrow">{eyebrow}</p><h1>{heading}</h1><p>{intro}</p><p class="finder-link">{cross_link}</p></section>
-    <section class="panel-section"><form class="filter-bar" method="get" action="{path}"><label>Search<input type="search" name="q" value="{e(q)}" placeholder="{e(placeholder)}"></label><label>Type<select name="type">{options}</select></label><button class="cta-primary slim" type="submit">Filter</button></form><div class="listing-grid">{cards_html}</div></section>'''
+    <section class="panel-section"><form class="filter-bar" method="get" action="{path}"><label>Search<input type="search" name="q" maxlength="120" value="{e(q)}" placeholder="{e(placeholder)}"></label><label>Type<select name="type">{options}</select></label><label>Country or region<input type="search" name="country" maxlength="120" value="{e(country)}" placeholder="e.g. Rwanda"></label><label>Education level<input type="search" name="level" list="level-suggestions" maxlength="120" value="{e(level)}" placeholder="e.g. secondary"><datalist id="level-suggestions"><option value="secondary"><option value="undergraduate"><option value="masters"><option value="doctoral"></datalist></label><label>Deadline<select name="deadline">{deadline_options}</select></label><button class="cta-primary slim" type="submit">Filter</button><a class="ghost-button slim" href="{path}">Clear</a></form><p class="filter-hint">Country and level match listing text, including some common level synonyms; they do not determine eligibility. Date filters use listed dates in UTC; an upcoming date does not prove applications are open. Confirm details with the official organiser.</p><p class="filter-hint">{len(items)} result{'s' if len(items) != 1 else ''}. <a href="/tracker">Open your private application tracker</a>. Clicking Saved ✓ removes that item and its tracker entry.</p><div class="listing-grid">{cards_html}</div></section>'''
     return page_shell(title, body, user, active)
 
 
@@ -1597,18 +1779,73 @@ def render_opportunities(user, query):
 def render_competitions(user, query):
     return render_listings(user, query, competitions=True)
 
+
+TRACKER_STATUSES = {'saved': 'Saved', 'preparing': 'Preparing', 'applied': 'Applied', 'awaiting': 'Awaiting decision'}
+REMINDER_CHOICES = (0, 1, 3, 7, 14)
+
+
+def saved_tracker_rows(conn, user_id):
+    # Existing bookmarks automatically appear as "Saved"; no data migration or
+    # copy is necessary. Every join and write is scoped to the signed-in user.
+    return conn.execute("""SELECT o.*,b.created_at AS saved_at,
+        COALESCE(t.status,'saved') AS tracker_status,COALESCE(t.reminder_days,0) AS reminder_days,
+        c.checked_at AS review_checked_at,c.availability AS review_availability,
+        c.deadline_snapshot AS review_deadline_snapshot,c.url_snapshot AS review_url_snapshot
+        FROM bookmarks b JOIN opportunities o ON o.id=b.opportunity_id
+        LEFT JOIN application_tracker t ON t.user_id=b.user_id AND t.opportunity_id=b.opportunity_id
+        LEFT JOIN opportunity_checks c ON c.opportunity_id=o.id
+        WHERE b.user_id=? ORDER BY o.deadline ASC,o.id ASC""", (user_id,)).fetchall()
+
+
+def tracker_reminder(item, today: date | None = None) -> str:
+    """A notice shown only when visiting; never schedules or sends email."""
+    days_before = _row_value(item, 'reminder_days', 0) or 0
+    if not days_before or _row_value(item, 'tracker_status', 'saved') not in ('saved', 'preparing'):
+        return ''
+    _, availability = current_listing_review(item)
+    listed = listed_deadline_date(item['deadline'])
+    if not listed or availability == 'closed': return ''
+    days = (listed - (today or datetime.now(timezone.utc).date())).days
+    if days < 0 or days > days_before: return ''
+    when = 'today' if days == 0 else f'in {days} day' + ('s' if days != 1 else '')
+    return f'Listed date is {when} (UTC). Confirm the exact deadline and time zone with the organiser.'
+
+
+def render_tracker(user, message=''):
+    with db() as conn:
+        saved = saved_tracker_rows(conn, user['id'])
+    cards = []
+    for item in saved:
+        status = item['tracker_status'] if item['tracker_status'] in TRACKER_STATUSES else 'saved'
+        reminder_days = item['reminder_days'] if item['reminder_days'] in REMINDER_CHOICES else 0
+        status_options = ''.join(f'<option value="{key}" {"selected" if key == status else ""}>{e(label)}</option>' for key, label in TRACKER_STATUSES.items())
+        reminder_options = ''.join(f'<option value="{n}" {"selected" if n == reminder_days else ""}>{"Off" if n == 0 else str(n) + (" day" if n == 1 else " days") + " before"}</option>' for n in REMINDER_CHOICES)
+        reminder = tracker_reminder(item)
+        timing_note = ''
+        if reminder_days and not listed_deadline_date(item['deadline']):
+            timing_note = '<p class="tracker-hint">This listing has no clear date, so a reminder cannot appear until its date is updated.</p>'
+        elif reminder_days and current_listing_review(item)[1] == 'closed':
+            timing_note = '<p class="tracker-hint">Reminders are paused while the listing is marked closed at the last check.</p>'
+        elif reminder_days and status in ('applied', 'awaiting'):
+            timing_note = '<p class="tracker-hint">Deadline reminders are paused after you mark an application applied or awaiting decision.</p>'
+        cards.append(f'''<li class="tracker-item"><h3>{e(item['title'])}</h3><p class="provider">{'Competition' if is_competition_listing(item) else 'Opportunity'} · {e(item['country'])}</p><p><strong>{e(listing_badge(item))}</strong> · {e(item['deadline'])}</p><p class="listing-review">{e(listing_review_note(item))}</p>{f'<p class="tracker-reminder">{e(reminder)}</p>' if reminder else ''}{timing_note}<p><a target="_blank" rel="noopener noreferrer" href="{e(anchor_url(item['url']))}">Open source page ↗</a></p><form method="post" action="/tracker/update" class="builder-form"><input type="hidden" name="csrf" value="{e(user['csrf'])}"><input type="hidden" name="opportunity_id" value="{item['id']}"><div class="form-row"><label>Application status<select name="status">{status_options}</select></label><label>On-site deadline reminder<select name="reminder_days">{reminder_options}</select></label></div><button class="cta-primary slim" type="submit">Update tracker</button></form><form method="post" action="/bookmark" class="tracker-remove"><input type="hidden" name="csrf" value="{e(user['csrf'])}"><input type="hidden" name="opportunity_id" value="{item['id']}"><input type="hidden" name="return_to" value="/tracker"><button class="ghost-button danger slim" type="submit">Remove saved item</button></form></li>''')
+    body = f'''<section class="page-hero compact"><p class="eyebrow">Your private workspace</p><h1>Application tracker.</h1><p>Keep track of the opportunities and competitions you save. Your progress is private to your account.</p></section><section class="panel-section tracker-page">{flash(message, 'success') if message else ''}<p>Choose a status and, optionally, an on-site reminder. Reminders appear only when you visit your dashboard or this page during the selected period. They are not emails, texts or push notifications.</p><p class="tracker-hint">Reminders use the listed calendar date in UTC and pause after you apply or when a listing is marked closed. If a date is unclear, there is no reminder. Always check the exact deadline, time zone and current status with the organiser. Removing a saved item also removes its tracker entry and reminder.</p><ul class="tracker-list">{''.join(cards) if cards else '<li class="empty">Nothing saved yet. Browse opportunities or competitions and choose Save.</li>'}</ul><p class="tracker-links"><a href="/opportunities">Browse opportunities</a> · <a href="/competitions">Browse competitions</a> · <a href="/dashboard">Back to dashboard</a></p></section>'''
+    return page_shell('Application tracker', body, user, 'dashboard')
+
+
 def render_dashboard(user):
     with db() as conn:
         projects = conn.execute("SELECT * FROM projects WHERE user_id=? ORDER BY updated_at DESC", (user['id'],)).fetchall()
-        saved = conn.execute("SELECT o.* FROM bookmarks b JOIN opportunities o ON o.id=b.opportunity_id WHERE b.user_id=? ORDER BY o.deadline ASC", (user['id'],)).fetchall()
+        saved = saved_tracker_rows(conn, user['id'])
         pledges = conn.execute("SELECT pl.*,p.title FROM pledges pl JOIN projects p ON p.id=pl.project_id WHERE pl.user_id=? ORDER BY pl.id DESC", (user['id'],)).fetchall()
         inbox = conn.execute("SELECT m.*,p.title FROM project_messages m JOIN projects p ON p.id=m.project_id WHERE p.user_id=? AND m.status='visible' ORDER BY m.id DESC LIMIT 8", (user['id'],)).fetchall()
         names = _registered_names(conn)
     project_cards = [f"<article class='mini-card'><span class='tag'>{e(p['status'].replace('_',' ').title())}</span><h3>{e(p['title'])}</h3><p>{e(p['summary'])}</p><a href='/workspace?edit={p['id']}'>Continue work →</a></article>" for p in projects]
     def saved_cards(items):
-        return [f"<li><a target='_blank' rel='noopener' href='{e(anchor_url(o['url']))}'>{e(o['title'])}</a><span>{e(deadline_badge(o['deadline']))}</span></li>" for o in items]
+        return [f"<li><a target='_blank' rel='noopener noreferrer' href='{e(anchor_url(o['url']))}'>{e(o['title'])}</a><span>{e(listing_badge(o))}</span></li>" for o in items]
     saved_opportunities = saved_cards([o for o in saved if not is_competition_listing(o)])
     saved_competitions = saved_cards([o for o in saved if is_competition_listing(o)])
+    reminder_cards = [f"<li><strong>{e(o['title'])}</strong><span>{e(tracker_reminder(o))}</span></li>" for o in saved if tracker_reminder(o)]
     pledge_cards = [f"<li>{money(pl['amount'])} for <a href='/project?id={pl['project_id']}'>{e(redact_public_text(pl['title'], names))}</a><span>{e(pl['status'].replace('_',' '))}</span></li>" for pl in pledges]
     inbox_cards = [f"<li><a href='/project?id={m['project_id']}'>{e(redact_public_text(m['title'], names))}</a><span>Community member: {e(redact_public_text(m['message'][:100], names))}</span></li>" for m in inbox]
     access_note = "Email verified" if user['email_verified'] else "Access granted by the owner; email not yet verified"
@@ -1616,6 +1853,7 @@ def render_dashboard(user):
     <section class='dashboard-grid'><div class='flash info'>{e(access_note)}.</div><div class='dash-panel large'><div class='panel-head'><h2>Your projects</h2><a href='/workspace'>New project</a></div><div class='mini-grid'>{''.join(project_cards) if project_cards else '<p class="empty">No drafts yet. Start one in the workspace.</p>'}</div></div>
     <div class='dash-panel'><h2>Saved opportunities</h2><ul class='clean-list'>{''.join(saved_opportunities) if saved_opportunities else '<li>No saved opportunities yet.</li>'}</ul></div>
     <div class='dash-panel'><h2>Saved competitions</h2><ul class='clean-list'>{''.join(saved_competitions) if saved_competitions else '<li>No saved competitions yet.</li>'}</ul></div>
+    <div class='dash-panel'><h2>Application tracker</h2><p class='muted'>Your private statuses and optional on-site deadline reminders.</p><ul class='clean-list'>{''.join(reminder_cards) if reminder_cards else '<li>No deadline reminders are due right now.</li>'}</ul><p class='tracker-hint'>Shown here only when you visit; no email or phone alerts.</p><a href='/tracker'>Open your tracker →</a></div>
     <div class='dash-panel'><h2>Your funding activity</h2><p class='muted'>Pending means a payment has not yet been confirmed by the owner.</p><ul class='clean-list'>{''.join(pledge_cards) if pledge_cards else '<li>No support records yet.</li>'}</ul></div>
     <div class='dash-panel'><h2>Project messages</h2><ul class='clean-list'>{''.join(inbox_cards) if inbox_cards else '<li>No questions yet.</li>'}</ul><a href='/messages'>Open messages →</a></div>
     <div class='dash-panel'><h2>Builder checklist</h2><ol class='check-list'><li>Save an opportunity.</li><li>Create a project draft.</li><li>Upload a prototype without private details.</li><li>Submit for owner review.</li></ol></div></section>"""
@@ -1830,11 +2068,48 @@ def render_email_setup_panel(csrf: str) -> str:
     </div>"""
 
 
+def opportunity_revision(row) -> str:
+    """Detect a concurrent edit without putting its free-text content in a URL."""
+    content = json.dumps([row['deadline'], row['url'], row['summary']], ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(content.encode('utf-8')).hexdigest()
+
+
+def render_admin_opportunities(user, query, message='', kind='success'):
+    q = (query.get('q', [''])[0] or '').strip()[:120]
+    try: requested_page = int(query.get('page', ['1'])[0])
+    except (ValueError, TypeError): requested_page = 1
+    where, params = '1=1', []
+    if q:
+        where = '(LOWER(o.title) LIKE ? OR LOWER(o.provider) LIKE ? OR LOWER(o.country) LIKE ?)'
+        params = [f'%{q.lower()}%'] * 3
+    with db() as conn:
+        count = conn.execute(f'SELECT COUNT(*) AS n FROM opportunities o WHERE {where}', params).fetchone()['n']
+        pages = max(1, math.ceil(count / 20))
+        page = max(1, min(requested_page, pages))
+        rows = conn.execute(f"""SELECT o.*,c.checked_at AS review_checked_at,c.availability AS review_availability,
+            c.deadline_snapshot AS review_deadline_snapshot,c.url_snapshot AS review_url_snapshot
+            FROM opportunities o LEFT JOIN opportunity_checks c ON c.opportunity_id=o.id
+            WHERE {where} ORDER BY o.title ASC,o.id ASC LIMIT 20 OFFSET ?""", params + [(page - 1) * 20]).fetchall()
+    cards = []
+    for item in rows:
+        _, status = current_listing_review(item)
+        options = ''.join(f'<option value="{value}" {"selected" if value == status else ""}>{label}</option>'
+                          for value, label in (('unknown','Unconfirmed'), ('open','Open when checked'), ('closed','Closed when checked')))
+        cards.append(f'''<article class="tracker-item admin-check-card"><h3>{e(item['title'])}</h3><p>{e(item['provider'])} · {e(item['country'])} · {e(item['type'])}</p><p class="listing-review">{e(listing_review_note(item))}</p><p><a href="{e(anchor_url(item['url']))}" target="_blank" rel="noopener noreferrer">Open current source ↗</a></p><form method="post" action="/admin/opportunity/check" class="builder-form"><input type="hidden" name="csrf" value="{e(user['csrf'])}"><input type="hidden" name="opportunity_id" value="{item['id']}"><input type="hidden" name="revision" value="{opportunity_revision(item)}"><input type="hidden" name="return_q" value="{e(q)}"><input type="hidden" name="return_page" value="{page}"><div class="form-row"><label>Listed deadline<input name="deadline" value="{e(item['deadline'])}" maxlength="80" required><span class="form-hint">Use YYYY-MM-DD when one exact date is known; otherwise describe the uncertainty.</span></label><label>Application status at this check<select name="availability">{options}</select></label></div><label>Official organiser page<input type="url" name="url" value="{e(item['url'])}" maxlength="2000" required></label><label>Listing summary<textarea name="summary" rows="4" maxlength="4000" required>{e(item['summary'])}</textarea><span class="form-hint">Correct or remove old claims if the current source no longer supports them.</span></label><label class="admin-review-note"><input type="checkbox" name="confirmed" value="1" required> I checked the current official organiser page, this deadline and status now.</label><button class="cta-primary slim" type="submit">Save checked listing</button></form></article>''')
+    def page_link(n, label):
+        return f'<a class="ghost-button slim" href="/admin/opportunities?{e(urlencode({"q":q,"page":n}))}">{label}</a>'
+    pagination = (page_link(page-1, '← Previous') if page > 1 else '') + f' <span>Page {page} of {pages} · {count} listings</span> ' + (page_link(page+1, 'Next →') if page < pages else '')
+    body = f'''<section class="page-hero compact"><p class="eyebrow">Owner review</p><h1>Check dates and official sources.</h1><p>Record a check only after opening the organiser's current page. Old listings have no invented check date.</p></section><section class="panel-section admin-checks">{flash(message, kind) if message else ''}<p>Update the deadline, source and summary to match the official page. If dates or status are uncertain, say so and choose Unconfirmed. A status records what you saw at that time; it can change.</p><form class="filter-bar" method="get" action="/admin/opportunities"><label>Find a listing<input type="search" name="q" maxlength="120" value="{e(q)}" placeholder="Title, provider or country"></label><button class="cta-primary slim" type="submit">Search</button><a class="ghost-button slim" href="/admin/opportunities">Clear</a></form><p>{pagination}</p><div class="admin-check-list">{''.join(cards) if cards else '<p class="empty">No listings match this search.</p>'}</div><p>{pagination}</p><a href="/admin#content">← Back to admin</a></section>'''
+    return page_shell('Review opportunity dates', body, user, 'admin')
+
+
 def render_admin(user, msg='', query=None, msg_kind='success'):
     query = query or {}
     if not msg:
         msg = {'added': 'Photo added to the homepage slideshow.',
                'removed': 'Photo removed from the homepage slideshow.'}.get(query.get('slide_result', [''])[0], '')
+        if not msg:
+            msg = {'added': 'Student story published.', 'removed': 'Student story removed from the website.'}.get(query.get('story_result', [''])[0], '')
     try: requested_user_page=int(query.get('users_page',['1'])[0])
     except (ValueError, TypeError): requested_user_page=1
     cutoff=(datetime.now(timezone.utc)-timedelta(days=7)).isoformat(timespec='seconds')
@@ -1858,6 +2133,7 @@ def render_admin(user, msg='', query=None, msg_kind='success'):
         projects=conn.execute('SELECT p.*,u.name maker_name FROM projects p JOIN users u ON u.id=p.user_id ORDER BY p.updated_at DESC LIMIT 250').fetchall()
         payout_projects=conn.execute("SELECT p.id,p.title FROM projects p WHERE EXISTS (SELECT 1 FROM pledges pl WHERE pl.project_id=p.id AND pl.status='paid_confirmed') ORDER BY p.title,p.id").fetchall()
         opps=conn.execute('SELECT * FROM opportunities ORDER BY created_at DESC LIMIT 12').fetchall()
+        stories=conn.execute('SELECT id,story,created_at FROM success_stories ORDER BY created_at DESC,id DESC').fetchall()
         logs=conn.execute('SELECT * FROM sync_logs ORDER BY id DESC LIMIT 5').fetchall()
         submissions=conn.execute("SELECT s.*,u.name submitter,u.email submitter_email FROM opportunity_submissions s JOIN users u ON u.id=s.user_id WHERE s.status='pending' ORDER BY s.id DESC LIMIT 30").fetchall()
         sources=conn.execute('SELECT * FROM feed_sources ORDER BY id').fetchall()
@@ -1892,6 +2168,7 @@ def render_admin(user, msg='', query=None, msg_kind='success'):
         pending_rows+=f"""<article class='mini-card moderation-card'><span class='tag'>Pending review</span><h3>{e(p['title'])}</h3><p class='provider'>Private owner record: {e(p['maker_name'])} · {e(p['maker_email'])}</p><p><strong>Category:</strong> {e(p['category'])} · <strong>Goal:</strong> {money(p['goal_amount'])} · <strong>Price:</strong> {money(p['price'])}</p><p><strong>Summary:</strong> {e(p['summary'])}</p><details><summary>Review complete description and all files</summary><p class='admin-project-detail'>{e(p['details']).replace(chr(10),'<br>')}</p><p class='muted'>Older links (not published): {e(p['demo_url'])} {e(p['repo_url'])}</p><ul class='clean-list'>{file_html or '<li>No files uploaded.</li>'}</ul></details><form method='post' action='/admin/project/action' class='builder-form'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='project_id' value='{p['id']}'><input type='hidden' name='review_version' value='{p['review_version']}'><label class='admin-review-note'><input type='checkbox' name='confirmed' value='1'> I reviewed the complete text and every file for personal information and safety.</label><div class='card-actions'><button name='action' value='approve' class='cta-primary slim'>Approve &amp; publish</button><button name='action' value='reject' class='ghost-button'>Reject</button></div></form></article>"""
     project_rows=''.join(f"<tr><td>{p['id']}</td><td>{e(p['title'])}</td><td>{e(p['maker_name'])}</td><td>{e(p['status'].replace('_',' ').title())}</td><td>{e(p['updated_at'][:10])}</td><td><form method='post' action='/admin/project/action' class='table-form'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='project_id' value='{p['id']}'><button name='action' value='draft' class='ghost-button'>Make draft</button><button name='action' value='reject' class='ghost-button'>Reject</button><button name='action' value='delete' class='ghost-button danger'>Delete</button></form></td></tr>" for p in projects)
     opp_rows=''.join(f"<tr><td>{e(o['type'])}</td><td>{e(o['title'])}</td><td>{e(o['deadline'])}</td><td><a href='{e(anchor_url(o['url']))}' target='_blank' rel='noopener noreferrer'>Source ↗</a></td><td><form method='post' action='/admin/opportunity/delete'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='opportunity_id' value='{o['id']}'><button class='ghost-button'>Delete</button></form></td></tr>" for o in opps)
+    story_rows=''.join(f"<article class='mini-card'><p>{e(s['story']).replace(chr(10),'<br>')}</p><p class='muted'>Added {e(s['created_at'][:10])} · owner attested permission and verification</p><form method='post' action='/admin/story/delete'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='story_id' value='{e(s['id'])}'><button class='ghost-button danger' type='submit'>Remove story</button></form></article>" for s in stories)
     log_rows=''.join(f"<li><strong>{e(l['imported'])}</strong> imported from {e(l['source'])}<br><span>{e(l['message'])}</span></li>" for l in logs)
     source_rows=''.join(f"<li><span>{e(r['url'])}</span><form method='post' action='/admin/source/fetch' class='table-form'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='url' value='{e(r['url'])}'><button class='ghost-button'>Fetch now</button></form><form method='post' action='/admin/source/delete' class='table-form'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='source_id' value='{r['id']}'><button class='ghost-button danger'>Remove</button></form></li>" for r in sources)
     def submission_card(r):
@@ -1902,7 +2179,7 @@ def render_admin(user, msg='', query=None, msg_kind='success'):
         if r['type'] not in choices: choices.append(r['type'])
         type_options = ''.join(f"<option value='{e(t)}' {'selected' if r['type']==t else ''}>{e(t)}</option>" for t in choices)
         type_field = f"<label>Listing type<select name='type'>{type_options}</select></label>"
-        return f"""<article class='mini-card moderation-card submission-card'>{preview}<span class='tag'>{e(r['type'])} · {'Link preview' if r['source_mode']=='link' else 'Manual entry'}</span><h3>{e(r['title'])}</h3><p>{e(r['summary'])}</p>{fetched}<p class='provider'>{e(r['submitter'])} · {e(r['submitter_email'])} · {e(r['deadline'])}</p><p><a href='{e(anchor_url(r['url']))}' target='_blank' rel='noopener noreferrer'>Open original link ↗</a></p><form method='post' action='/admin/submission/action' class='card-actions'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='submission_id' value='{r['id']}'>{type_field}{edit}<div class='card-actions'><label class='admin-review-note'><input type='checkbox' name='confirmed' value='1'> I checked the official page</label><button name='action' value='approve' class='cta-primary slim'>Approve &amp; publish</button><button name='action' value='reject' class='ghost-button'>Reject</button></div></form></article>"""
+        return f"""<article class='mini-card moderation-card submission-card'>{preview}<span class='tag'>{e(r['type'])} · {'Link preview' if r['source_mode']=='link' else 'Manual entry'}</span><h3>{e(r['title'])}</h3><p>{e(r['summary'])}</p>{fetched}<p class='provider'>{e(r['submitter'])} · {e(r['submitter_email'])} · {e(r['deadline'])}</p><p><a href='{e(anchor_url(r['url']))}' target='_blank' rel='noopener noreferrer'>Open original link ↗</a></p><form method='post' action='/admin/submission/action' class='card-actions'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='submission_id' value='{r['id']}'>{type_field}{edit}<div class='card-actions'><label class='admin-review-note'><input type='checkbox' name='confirmed' value='1'> I checked the current official organiser page and deadline</label><button name='action' value='approve' class='cta-primary slim'>Approve &amp; publish</button><button name='action' value='reject' class='ghost-button'>Reject</button></div></form></article>"""
     sub_rows=''.join(submission_card(r) for r in submissions)
     incident_rows=''.join(f"""<article class='mini-card'><span class='tag'>Flagged · {e(i['reason'])}</span><p><strong>{e(i['name'] or 'Deleted account')}</strong> · {e(i['email'] or '')} · {e(i['title'] or 'Project removed')}</p><p class='admin-private-text'>{e(i['raw_text'])}</p><form method='post' action='/admin/message/review'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='kind' value='incident'><input type='hidden' name='record_id' value='{i['id']}'><button name='action' value='reviewed' class='ghost-button'>Mark reviewed</button></form></article>""" for i in incidents)
     legacy_rows=''.join(f"""<article class='mini-card'><span class='tag'>Older message · not published</span><p><strong>{e(m['name'])}</strong> · {e(m['email'])} · {e(m['title'])}</p><p class='admin-private-text'>{e(m['message'])}</p><form method='post' action='/admin/message/review' class='table-form'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='kind' value='legacy'><input type='hidden' name='record_id' value='{m['id']}'><button name='action' value='approve' class='ghost-button'>Publish if safe</button><button name='action' value='delete' class='ghost-button danger'>Delete</button></form></article>""" for m in legacy)
@@ -1919,7 +2196,7 @@ def render_admin(user, msg='', query=None, msg_kind='success'):
     blocked_phrases=get_setting('message_blocked_phrases','')
     storage_note = ('Accounts use the database and new uploads use a private storage bucket. Keep independent backups; free plans have size and inactivity limits.' if CLOUD_STORAGE else ('Photos and account data use the configured database. Keep independent backups; free storage has size and inactivity limits.' if DATABASE_URL else 'Without a persistent disk, a Render deploy or restart can erase slideshow changes and other data. Keep backups.'))
     body=f"""<section class='page-hero compact admin-hero'><p class='eyebrow'>Admin command center</p><h1>Manage reviews, people and funding.</h1><p>Owner-only tools for {e(OWNER_ADMIN_EMAIL)}. Personal records below are private.</p></section>
-    <section class='admin-shell'><aside class='admin-sidebar'><p class='eyebrow eyebrow-dark'>Workspace</p><h2>Admin menu</h2><nav class='admin-nav' aria-label='Admin sections'><a href='#review'>① Review queue</a><a href='#content'>② Content</a><a href='#slideshow-settings' class='admin-nav-child'>↳ Slideshow photos</a><a href='#automation'>③ Automation</a><a href='#people'>④ People</a><a href='#email-delivery' class='admin-nav-child'>↳ Account email</a><a href='#safety'>⑤ Message safety</a><a href='#funding'>⑥ Funding</a></nav><p class='admin-sidebar-note'>Review project text, files and opportunity links before publication.</p></aside><div class='admin-main'><div class='stats-row'>{cards}</div>{flash(msg,msg_kind) if msg else ''}
+    <section class='admin-shell'><aside class='admin-sidebar'><p class='eyebrow eyebrow-dark'>Workspace</p><h2>Admin menu</h2><nav class='admin-nav' aria-label='Admin sections'><a href='#review'>① Review queue</a><a href='#content'>② Content</a><a href='#slideshow-settings' class='admin-nav-child'>↳ Slideshow photos</a><a href='/admin/opportunities' class='admin-nav-child'>↳ Check listing dates</a><a href='#student-stories-admin' class='admin-nav-child'>↳ Student stories</a><a href='#automation'>③ Automation</a><a href='#people'>④ People</a><a href='#email-delivery' class='admin-nav-child'>↳ Account email</a><a href='#safety'>⑤ Message safety</a><a href='#funding'>⑥ Funding</a></nav><p class='admin-sidebar-note'>Review project text, files and opportunity links before publication.</p></aside><div class='admin-main'><div class='stats-row'>{cards}</div>{flash(msg,msg_kind) if msg else ''}
     <h2 class='admin-group-title' id='review'>1 · Review queue</h2><div class='dash-panel wide' id='submissions'><h2>Community submissions</h2><p class='muted'>Submissions stay private until approved. Verify the original page and deadlines.</p><div class='mini-grid'>{sub_rows or '<p class="empty">No submissions waiting for review.</p>'}</div></div>
     <div class='dash-panel wide'><h2>Project moderation queue</h2><p class='muted'>Open every project, read its full text and inspect each attachment for identifying information. Automatic filters cannot inspect file contents. Reject material you cannot approve safely.</p><div class='mini-grid'>{pending_rows or '<p class="empty">No projects waiting for review.</p>'}</div></div>
     <h2 class='admin-group-title' id='content'>2 · Content &amp; catalogue</h2>
@@ -1928,8 +2205,9 @@ def render_admin(user, msg='', query=None, msg_kind='success'):
     <p class='slide-admin-warning'><strong>Storage:</strong> {e(storage_note)} Only publish photos when you have permission and any required consent, especially for minors. Removing a photo cannot recall copies already shared.</p>
     <form method='post' action='/admin/slideshow/add' enctype='multipart/form-data' class='builder-form slide-upload-form'><input type='hidden' name='csrf' value='{csrf}'><label>Choose a photo<input type='file' name='photo' accept='image/jpeg,image/png,image/webp' required><span class='form-hint'>JPEG, PNG or WebP · maximum 8 MB · metadata is removed.</span></label><label>Photo description <span class='optional'>(optional)</span><input type='text' name='caption' maxlength='160' placeholder='Describe this photo'><span class='form-hint'>Shown on the photo and used for accessibility.</span></label><button class='cta-primary slim' type='submit'>Add photo to slideshow</button></form>
     <div class='admin-slide-grid'>{slide_cards or '<p class="empty">No slideshow photos yet. Add one above to show the slideshow.</p>'}</div></div>
-    <div class='dash-panel admin-form' id='add-opportunity'><h2>Add a listing manually</h2><p class='muted'>Choose Competition or Hackathon to place a contest in the Competitions section.</p><form method='post' action='/admin/opportunity/add' class='builder-form'><input type='hidden' name='csrf' value='{csrf}'><div class='form-row'><label>Type<select name='type'><option>Scholarship</option><option>Internship</option><option>Competition</option><option>Grant</option><option>Hackathon</option><option>Opportunity</option></select></label><label>Deadline<input required name='deadline' placeholder='YYYY-MM-DD or See official page'></label></div><label>Title<input required name='title'></label><div class='form-row'><label>Provider<input required name='provider'></label><label>Country / region<input required name='country' value='Global'></label></div><label>Level<input required name='level' value='Students'></label><label>Application URL<input required type='url' name='url'></label><label>Summary<textarea required name='summary' rows='4'></textarea></label><label>Tags<input name='tags'></label><button class='cta-primary'>Post opportunity</button></form></div>
-    <div class='dash-panel'><h2>Newest opportunities</h2><div class='table-wrap'><table><thead><tr><th>Type</th><th>Title</th><th>Deadline</th><th>Link</th><th>Action</th></tr></thead><tbody>{opp_rows}</tbody></table></div></div>
+    <div class='dash-panel admin-form' id='add-opportunity'><h2>Add a listing manually</h2><p class='muted'>Choose Competition or Hackathon to place a contest in the Competitions section. After posting, use Check listing dates to record an actual review.</p><form method='post' action='/admin/opportunity/add' class='builder-form'><input type='hidden' name='csrf' value='{csrf}'><div class='form-row'><label>Type<select name='type'><option>Scholarship</option><option>Internship</option><option>Competition</option><option>Grant</option><option>Hackathon</option><option>Opportunity</option></select></label><label>Deadline<input required name='deadline' placeholder='YYYY-MM-DD or See official page'></label></div><label>Title<input required name='title'></label><div class='form-row'><label>Provider<input required name='provider'></label><label>Country / region<input required name='country' value='Global'></label></div><label>Level<input required name='level' value='Students'></label><label>Application URL<input required type='url' name='url'></label><label>Summary<textarea required name='summary' rows='4'></textarea></label><label>Tags<input name='tags'></label><button class='cta-primary'>Post opportunity</button></form></div>
+    <div class='dash-panel'><h2>Newest opportunities</h2><p class='muted'>Last-checked dates appear only after you review a listing's current official page.</p><p><a href='/admin/opportunities'>Review and update all listing dates and sources →</a></p><div class='table-wrap'><table><thead><tr><th>Type</th><th>Title</th><th>Deadline</th><th>Link</th><th>Action</th></tr></thead><tbody>{opp_rows}</tbody></table></div></div>
+    <div class='dash-panel wide' id='student-stories-admin'><h2>Student stories</h2><p class='muted'>Only share a genuine story after checking it and obtaining the person's permission, plus any required parent or guardian permission for a minor. Do not include names, contact details or other identifying information. Automated checks cannot catch everything. Stories appear publicly on the homepage and trust page.</p><form method='post' action='/admin/story/add' class='builder-form'><input type='hidden' name='csrf' value='{csrf}'><label>Anonymous story<textarea name='story' rows='4' minlength='20' maxlength='600' required placeholder='Write a short, verified experience without names or contact details.'></textarea></label><label class='admin-review-note'><input type='checkbox' name='verified' value='1' required> I checked that this story is genuine and accurate.</label><label class='admin-review-note'><input type='checkbox' name='consent' value='1' required> I have permission to publish it, including any required guardian permission.</label><button class='cta-primary slim' type='submit'>Publish anonymous story</button></form><div class='mini-grid'>{story_rows or '<p class="empty">No student stories have been published.</p>'}</div></div>
     <h2 class='admin-group-title' id='automation'>3 · Automation &amp; imports</h2><div class='dash-panel'><h2>Automatic opportunity posting</h2><p class='muted'>Imports from saved sources; verify deadlines. Auto-import is {'ON' if auto_on else 'OFF'}.</p><form method='post' action='/admin/auto-sync' class='table-form'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='enabled' value='{'0' if auto_on else '1'}'><button class='ghost-button'>Turn {'off' if auto_on else 'on'} auto-import</button></form><form method='post' action='/admin/sync' class='table-form'><input type='hidden' name='csrf' value='{csrf}'><button class='cta-primary slim'>Sync now</button></form><ul class='clean-list'>{log_rows or '<li>No syncs yet.</li>'}</ul></div>
     <div class='dash-panel'><h2>Auto-import &amp; source links</h2><form method='post' action='/admin/source/add' class='builder-form'><input type='hidden' name='csrf' value='{csrf}'><label>Add a feed or webpage link<input name='url' type='url' placeholder='https://example.com/feed' required></label><button class='cta-primary slim'>Save link</button></form><form method='post' action='/admin/source/fetch' class='builder-form'><input type='hidden' name='csrf' value='{csrf}'><label>Fetch a one-off link<input name='url' type='url' required></label><button class='ghost-button'>Fetch now</button></form><ul class='clean-list admin-source-list'>{source_rows or '<li>No saved sources.</li>'}</ul></div>
     <h2 class='admin-group-title' id='people'>4 · People &amp; records</h2><div class='dash-panel wide'><h2>User controls</h2><p class='muted'>Active = signed-in activity in the last 7 days. Email verification and a manual access grant are separate.</p><div class='user-pagination'>{user_pagination}</div><div class='table-wrap'><table><thead><tr><th>ID</th><th>Name</th><th>Private email / phone</th><th>Email proof</th><th>Access</th><th>Last active</th><th>Role</th><th>Actions</th></tr></thead><tbody>{user_rows}</tbody></table></div></div>
@@ -1982,7 +2260,9 @@ class ScholarHandler(BaseHTTPRequestHandler):
         base = search_site_base_url()
         if not base:
             return ''
-        urls = ['/', '/signup', '/login']
+        # The guides contain only general public advice, never private records or
+        # the sign-in-gated opportunity catalogue.
+        urls = ['/', '/signup', '/login', *growth_content.PUBLIC_CONTENT_PATHS]
         items = ''.join(f'<url><loc>{e(base + path)}</loc></url>' for path in urls)
         return "<?xml version='1.0' encoding='UTF-8'?><urlset xmlns='http://www.sitemaps.org/schemas/sitemap/0.9'>" + items + '</urlset>'
 
@@ -2081,6 +2361,16 @@ class ScholarHandler(BaseHTTPRequestHandler):
         if path == "/download": return self.serve_download(query, user)
         if path == "/admin/submission/preview": return self.serve_submission_preview(query, user)
         if path == "/": return self.send_html(render_home(user))
+        if path == '/guides':
+            return self.send_html(page_shell('Student Guides', growth_content.render_guides_index(), user, 'guides',
+                description='Practical student guides to scholarships, international competitions and applications.', public_path=path))
+        if path in growth_content.GUIDES:
+            guide = growth_content.GUIDES[path]
+            return self.send_html(page_shell(guide['title'], growth_content.render_guide(path), user, 'guides',
+                description=guide['description'], public_path=path))
+        if path == '/trust':
+            return self.send_html(page_shell('Privacy, Review and Trust', growth_content.render_trust(render_public_stories()), user,
+                description='Learn how 70Scholar handles account privacy, owner review, project support and student stories.', public_path=path))
         if path == "/signup": return self.send_html(render_auth("signup"))
         if path == "/login": return self.send_html(render_auth("login", next_url=query.get("next", [""])[0]))
         if path == "/verify-email": return self.handle_verify_email(query)
@@ -2091,7 +2381,8 @@ class ScholarHandler(BaseHTTPRequestHandler):
             requested_type = (query.get('type', [''])[0] or '').strip().lower()
             if requested_type in COMPETITION_TYPES:
                 target = {'type': 'Hackathon' if requested_type in ('hackathon', 'hackathons') else 'Competition'}
-                if query.get('q', [''])[0]: target['q'] = query['q'][0]
+                for key in ('q', 'country', 'level', 'deadline'):
+                    if query.get(key, [''])[0]: target[key] = query[key][0][:120]
                 return self.redirect('/competitions?' + urlencode(target))
             return self.send_html(render_opportunities(user, query))
         if path == "/competitions": return self.send_html(render_competitions(user, query))
@@ -2101,6 +2392,8 @@ class ScholarHandler(BaseHTTPRequestHandler):
         if path == "/submit": return self.send_html(render_submit(user))
         if path == "/dashboard":
             user=self.require_user(); return None if not user else self.send_html(render_dashboard(user))
+        if path == '/tracker':
+            return self.send_html(render_tracker(user, 'Tracker updated.' if query.get('updated', [''])[0] == '1' else ''))
         if path == "/account":
             user=self.require_user(); return None if not user else self.send_html(render_account(user))
         if path == "/messages":
@@ -2112,6 +2405,10 @@ class ScholarHandler(BaseHTTPRequestHandler):
             if not user: return None
             if not is_admin(user): return self.send_html(page_shell("Forbidden", "<section class='panel-section'><h1>Admin only</h1></section>", user), 403)
             return self.send_html(render_admin(user,query=query))
+        if path == '/admin/opportunities':
+            if not is_admin(user): return self.send_html(render_notice('Forbidden','Owner admin only.',user),403)
+            message = 'Listing check recorded.' if query.get('checked', [''])[0] == '1' else ''
+            return self.send_html(render_admin_opportunities(user, query, message))
         if path == "/payment/start": return self.handle_payment_start(user, query)
         if path == "/payment/success": return self.handle_payment_success(user, query)
         if path == "/marketplace": return self.send_html(render_marketplace(user))
@@ -2143,9 +2440,18 @@ class ScholarHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mimetypes.guess_type(str(target))[0] or "application/octet-stream")
         self.send_header("Content-Length", str(len(data)))
         self.send_header('X-Content-Type-Options','nosniff')
-        if is_bundled_slide: self.send_header('Cache-Control','no-store')
+        if is_bundled_slide:
+            # Owner removal should stop future photo loads; never retain them in
+            # a browser cache merely for the sake of performance.
+            self.send_header('Cache-Control','no-store')
+        elif parse_qs(urlparse(self.path).query).get('v') == [APP_VERSION]:
+            self.send_header('Cache-Control','public, max-age=86400, immutable')
+        else:
+            self.send_header('Cache-Control','public, max-age=300')
         self.end_headers()
-        if not head: self.wfile.write(data)
+        if not head:
+            try: self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError): pass  # A visitor navigated away.
     def serve_slide_image(self, query, head=False):
         raw_id=query.get('id',[''])[0]
         if not raw_id.isdigit() or len(raw_id)>18:
@@ -2303,12 +2609,35 @@ class ScholarHandler(BaseHTTPRequestHandler):
             destination = '/opportunities'
             if re.fullmatch(r'[0-9]{1,18}', oid):
                 with db() as conn:
+                    conn.execute('BEGIN IMMEDIATE')
                     item = conn.execute('SELECT id,type,title FROM opportunities WHERE id=?', (int(oid),)).fetchone()
                     if item:
                         destination = '/competitions' if is_competition_listing(item) else '/opportunities'
-                        if conn.execute("SELECT 1 FROM bookmarks WHERE user_id=? AND opportunity_id=?", (user["id"], int(oid))).fetchone(): conn.execute("DELETE FROM bookmarks WHERE user_id=? AND opportunity_id=?", (user["id"], int(oid)))
-                        else: conn.execute("INSERT OR IGNORE INTO bookmarks(user_id,opportunity_id,created_at) VALUES(?,?,?)", (user["id"], int(oid), now_iso()))
+                        if conn.execute("SELECT 1 FROM bookmarks WHERE user_id=? AND opportunity_id=?", (user["id"], int(oid))).fetchone():
+                            conn.execute("DELETE FROM application_tracker WHERE user_id=? AND opportunity_id=?", (user['id'], int(oid)))
+                            conn.execute("DELETE FROM bookmarks WHERE user_id=? AND opportunity_id=?", (user['id'], int(oid)))
+                        else:
+                            conn.execute("INSERT OR IGNORE INTO bookmarks(user_id,opportunity_id,created_at) VALUES(?,?,?)", (user['id'], int(oid), now_iso()))
+                # Only the two local catalogue views or the tracker may be used as
+                # a return destination. Rebuild known parameters to prevent an open redirect.
+                raw_return = form.get('return_to', '')
+                try:
+                    parsed = urlparse(raw_return)
+                    if (len(raw_return) <= 1500 and not parsed.scheme and not parsed.netloc and not parsed.fragment
+                        and not any(ord(c) < 32 or c == '\\' for c in raw_return)):
+                        if parsed.path == '/tracker' and not parsed.query:
+                            destination = '/tracker'
+                        elif parsed.path == destination:
+                            values = parse_qs(parsed.query)
+                            safe = {k: values[k][0][:120] for k in ('q','type','country','level','deadline') if values.get(k)}
+                            if safe: destination += '?' + urlencode(safe)
+                except ValueError:
+                    pass
             return self.redirect(destination)
+        if path == '/tracker/update':
+            form=self.read_form()
+            if not self.verify_csrf(user, form): return self.send_html(render_notice('Security check failed','Please reload and try again.',user),403)
+            return self.handle_tracker_update(user, form)
         if path == "/project/save":
             form=self.read_form()
             if not user: return self.redirect("/login")
@@ -2327,6 +2656,13 @@ class ScholarHandler(BaseHTTPRequestHandler):
             form=self.read_form()
             if not self.verify_csrf(user,form): return self.send_html(page_shell("Security check failed", "<section class='panel-section'>CSRF check failed.</section>", user),403)
             return self.handle_admin_slide_remove(user,form)
+        if path in ('/admin/opportunity/check', '/admin/story/add', '/admin/story/delete'):
+            if not is_admin(user): return self.send_html(render_notice('Forbidden','Owner admin only.',user),403)
+            form=self.read_form()
+            if not self.verify_csrf(user,form): return self.send_html(render_notice('Security check failed','Please reload and try again.',user),403)
+            return {'/admin/opportunity/check': self.handle_admin_check_opportunity,
+                    '/admin/story/add': self.handle_admin_story_add,
+                    '/admin/story/delete': self.handle_admin_story_delete}[path](user,form)
         if path == "/admin/opportunity/add":
             form=self.read_form();
             if not user: return self.redirect("/login")
@@ -2753,6 +3089,88 @@ class ScholarHandler(BaseHTTPRequestHandler):
         if not removed: return self.send_html(render_admin(user,'Photo not found.',msg_kind='error'),404)
         return self.redirect('/admin?slide_result=removed#slideshow-settings')
 
+    def handle_admin_check_opportunity(self, user, form):
+        oid = form.get('opportunity_id', '')
+        deadline = (form.get('deadline') or '').strip()
+        url = (form.get('url') or '').strip()
+        summary = (form.get('summary') or '').strip()
+        availability = form.get('availability', '')
+        revision = form.get('revision', '')
+        query = {'q': [(form.get('return_q') or '')[:120]], 'page': [(form.get('return_page') or '1')[:10]]}
+        error = ''
+        if (not re.fullmatch(r'[0-9]{1,18}', oid) or not re.fullmatch(r'[a-f0-9]{64}', revision) or
+            not deadline or len(deadline) > 80 or any(ord(c) < 32 for c in deadline) or
+            not summary or len(summary) > 4000 or not external_http_link(url) or
+            availability not in ('unknown','open','closed') or form.get('confirmed') != '1'):
+            return self.send_html(render_admin_opportunities(user, query, 'Review the official page, complete the fields and confirm your check.', 'error'),400)
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT * FROM opportunities WHERE id=?', (int(oid),)).fetchone()
+            if not row:
+                error = 'That listing no longer exists.'
+            elif not secrets.compare_digest(opportunity_revision(row), revision):
+                error = 'This listing changed during your review. Reload it and check the current details again.'
+            else:
+                edited = dict(row); edited.update(deadline=deadline, url=url, summary=summary)
+                cur = conn.execute("""UPDATE opportunities SET deadline=?,url=?,summary=?,auto_description=?
+                    WHERE id=? AND deadline=? AND url=? AND summary=?""",
+                    (deadline, url, summary, make_auto_description(edited), int(oid), row['deadline'], row['url'], row['summary']))
+                if cur.rowcount != 1:
+                    error = 'This listing changed during your review. Reload it and check the current details again.'
+                else:
+                    conn.execute("""INSERT INTO opportunity_checks(opportunity_id,checked_at,checked_by,availability,deadline_snapshot,url_snapshot)
+                        VALUES(?,?,?,?,?,?) ON CONFLICT(opportunity_id) DO UPDATE SET checked_at=excluded.checked_at,
+                        checked_by=excluded.checked_by,availability=excluded.availability,
+                        deadline_snapshot=excluded.deadline_snapshot,url_snapshot=excluded.url_snapshot""",
+                        (int(oid), now_iso(), user['id'], availability, deadline, url))
+        if error:
+            return self.send_html(render_admin_opportunities(user, query, error, 'error'),409 if row else 404)
+        return self.redirect('/admin/opportunities?' + urlencode({'q': query['q'][0], 'page': query['page'][0], 'checked': '1'}))
+
+    def handle_admin_story_add(self, user, form):
+        story = (form.get('story') or '').strip()
+        if not 20 <= len(story) <= 600 or form.get('verified') != '1' or form.get('consent') != '1':
+            return self.send_html(render_admin(user, 'Write a short story and confirm both accuracy and permission before publishing.', msg_kind='error'),400)
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            reason = message_violation(story, _registered_names(conn))
+            count = conn.execute('SELECT COUNT(*) AS n FROM success_stories').fetchone()['n']
+            if not reason and count < 20:
+                conn.execute('INSERT INTO success_stories(id,story,created_at,created_by,consent_attested,verified_attested) VALUES(?,?,?,?,1,1)',
+                             (secrets.token_hex(16), story, now_iso(), user['id']))
+        if reason:
+            return self.send_html(render_admin(user, 'Remove names, contact details, links or unsafe content before publishing. Check for other identifying details too.', msg_kind='error'),400)
+        if count >= 20:
+            return self.send_html(render_admin(user, 'The story section can hold 20 stories. Remove one before adding another.', msg_kind='error'),400)
+        return self.redirect('/admin?story_result=added#student-stories-admin')
+
+    def handle_admin_story_delete(self, user, form):
+        sid = form.get('story_id', '')
+        if not re.fullmatch(r'[a-f0-9]{32}', sid):
+            return self.send_html(render_admin(user, 'Invalid story.', msg_kind='error'),400)
+        with db() as conn:
+            removed = conn.execute('DELETE FROM success_stories WHERE id=?', (sid,)).rowcount
+        if not removed: return self.send_html(render_admin(user, 'Story not found.', msg_kind='error'),404)
+        return self.redirect('/admin?story_result=removed#student-stories-admin')
+
+    def handle_tracker_update(self, user, form):
+        oid = form.get('opportunity_id', '')
+        status = form.get('status', '')
+        reminder = form.get('reminder_days', '')
+        if not re.fullmatch(r'[0-9]{1,18}', oid) or status not in TRACKER_STATUSES or reminder not in ('0','1','3','7','14'):
+            return self.send_html(render_notice('Invalid tracker update','Choose a listed status and reminder option.',user),400)
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            exists = conn.execute('SELECT 1 FROM bookmarks WHERE user_id=? AND opportunity_id=?', (user['id'], int(oid))).fetchone()
+            if exists:
+                conn.execute("""INSERT INTO application_tracker(user_id,opportunity_id,status,reminder_days,updated_at)
+                    VALUES(?,?,?,?,?) ON CONFLICT(user_id,opportunity_id) DO UPDATE SET
+                    status=excluded.status,reminder_days=excluded.reminder_days,updated_at=excluded.updated_at""",
+                    (user['id'], int(oid), status, int(reminder), now_iso()))
+        if not exists:
+            return self.send_html(render_notice('Saved item not found','Save this item to your account before tracking it.',user),404)
+        return self.redirect('/tracker?updated=1')
+
     def handle_admin_add_opportunity(self, user, form):
         fields = {k: form.get(k, "").strip() for k in ["type","title","provider","country","level","deadline","url","summary","tags"]}
         if not all(fields[k] for k in ["type","title","provider","country","level","deadline","url","summary"]) or not external_http_link(fields['url']):
@@ -2895,6 +3313,8 @@ class ScholarHandler(BaseHTTPRequestHandler):
             row=conn.execute("SELECT * FROM opportunity_submissions WHERE id=?", (int(sid),)).fetchone()
             if not row: return self.send_html(render_admin(user, "Submission not found."), 404)
             if action == "approve":
+                if not external_http_link(row['url']):
+                    return self.send_html(render_admin(user, 'An ordinary public organiser URL is required before approval.'),400)
                 published_type=(form.get('type') or row['type']).strip()[:80]
                 if published_type not in LISTING_TYPES and published_type != row['type']:
                     return self.send_html(render_admin(user, 'Choose a valid listing type.'), 400)
@@ -2910,6 +3330,10 @@ class ScholarHandler(BaseHTTPRequestHandler):
                     conn.execute("UPDATE opportunities SET auto_description=? WHERE id=?",
                         (make_auto_description({"type":published_type,"title":title,"provider":provider,
                           "country":row["country"],"level":row["level"],"deadline":deadline,"summary":summary}), cur.lastrowid))
+                    # The approval checkbox is a direct owner attestation. No claim
+                    # that applications are currently open is inferred from it.
+                    conn.execute("""INSERT INTO opportunity_checks(opportunity_id,checked_at,checked_by,availability,deadline_snapshot,url_snapshot)
+                        VALUES(?,?,?,'unknown',?,?)""", (cur.lastrowid, now_iso(), user['id'], deadline, row['url']))
                 conn.execute("UPDATE opportunity_submissions SET type=?, status='approved', reviewed_at=? WHERE id=?", (published_type, now_iso(), int(sid)))
                 message=f"Approved and published: {title}"
             else:

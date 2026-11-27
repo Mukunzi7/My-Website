@@ -41,7 +41,7 @@ if (!root || !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(root).hostnam
       assert.equal(await cards.filter({ hasText: 'International Physics Olympiad Test' }).count(), 1);
       assert.equal(await cards.filter({ hasText: 'GirlCode Pan-African Hackathon' }).count(), 0);
       await cards.filter({ hasText: 'International Physics Olympiad Test' }).getByRole('button', { name: 'Save', exact: true }).click();
-      await page.waitForURL('**/competitions');
+      await page.waitForURL('**/competitions?q=PHYSICS');
       cards = page.locator('.listing-card');
       assert.equal(await cards.filter({ hasText: 'International Physics Olympiad Test' }).getByRole('button', { name: 'Saved ✓' }).count(), 1);
       await page.goto(root + '/dashboard');
@@ -57,7 +57,7 @@ if (!root || !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(root).hostnam
       assert.equal(await legacyCard.count(), 1);
       // Reset this synthetic bookmark before testing the next viewport.
       await legacyCard.getByRole('button', { name: 'Saved ✓' }).click();
-      await page.waitForURL('**/competitions');
+      await page.waitForURL('**/competitions?*');
       assert.deepEqual(errors, []);
       console.log('PASS browser width', width, ': navigation, gating, separation, search, saving and old link');
       await ctx.close();

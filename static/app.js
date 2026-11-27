@@ -310,25 +310,52 @@
   var show = $('#slideshow');
   if (show) {
     var slides = $$('.slide', show), dots = $$('.slide-dot', show), counter = $('#slideCurrent');
-    var idx = 0, timer = null, INTERVAL = 5000;
+    var idx = 0, timer = null, INTERVAL = 5000, hovering = false;
+    var inView = !('IntersectionObserver' in window);
+    var motion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    function loadSlide(n) {
+      var image = slides[(n + slides.length) % slides.length].querySelector('img[data-src]');
+      if (image) { image.src = image.getAttribute('data-src'); image.removeAttribute('data-src'); }
+    }
     function go(n) {
+      if (!slides.length) return;
       idx = (n + slides.length) % slides.length;
-      slides.forEach(function (el, i) { el.classList.toggle('is-active', i === idx); });
+      loadSlide(idx);
+      if (inView && slides.length > 1) loadSlide(idx + 1);
+      slides.forEach(function (el, i) {
+        el.classList.toggle('is-active', i === idx);
+        el.setAttribute('aria-hidden', i === idx ? 'false' : 'true');
+      });
       dots.forEach(function (el, i) { el.classList.toggle('is-active', i === idx); });
       if (counter) counter.textContent = String(idx + 1);
     }
-    function play() { stop(); timer = window.setInterval(function () { go(idx + 1); }, INTERVAL); }
     function stop() { if (timer) { window.clearInterval(timer); timer = null; } }
+    function syncPlayback() {
+      stop();
+      /* Avoid unnecessary work off-screen and respect reduced-motion settings;
+         arrows and dots always remain available. */
+      if (slides.length > 1 && inView && !hovering && !document.hidden && !(motion && motion.matches)) {
+        timer = window.setInterval(function () { go(idx + 1); }, INTERVAL);
+      }
+    }
     $$('.slide-nav', show).forEach(function (b) {
-      b.addEventListener('click', function () { go(idx + Number(b.getAttribute('data-dir'))); play(); });
+      b.addEventListener('click', function () { go(idx + Number(b.getAttribute('data-dir'))); syncPlayback(); });
     });
     dots.forEach(function (d) {
-      d.addEventListener('click', function () { go(Number(d.getAttribute('data-go'))); play(); });
+      d.addEventListener('click', function () { go(Number(d.getAttribute('data-go'))); syncPlayback(); });
     });
-    show.addEventListener('mouseenter', stop);
-    show.addEventListener('mouseleave', play);
-    document.addEventListener('visibilitychange', function () { document.hidden ? stop() : play(); });
-    go(0); play();
+    show.addEventListener('mouseenter', function () { hovering = true; syncPlayback(); });
+    show.addEventListener('mouseleave', function () { hovering = false; syncPlayback(); });
+    document.addEventListener('visibilitychange', syncPlayback);
+    if (motion && motion.addEventListener) motion.addEventListener('change', syncPlayback);
+    if ('IntersectionObserver' in window) {
+      new IntersectionObserver(function (entries) {
+        inView = entries.some(function (entry) { return entry.isIntersecting; });
+        if (inView && slides.length > 1) loadSlide(idx + 1);
+        syncPlayback();
+      }, { threshold: .01 }).observe(show);
+    }
+    go(0); syncPlayback();
   }
 
   /* ---------------------------------------------------- animated counters */
