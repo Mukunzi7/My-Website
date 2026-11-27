@@ -24,7 +24,8 @@ from http.server import ThreadingHTTPServer
 ROOT=Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
 os.environ['ADMIN_PASSWORD']='TestOwnerPassword123!'
-for key in ('EMAIL_PROVIDER', 'BREVO_API_KEY', 'BREVO_FROM', 'BIRD_API_KEY', 'SMTP_HOST'):
+for key in ('EMAIL_PROVIDER', 'BREVO_API_KEY', 'BREVO_FROM', 'BIRD_API_KEY', 'SMTP_HOST',
+            'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_SIGNIN_ENABLED', 'GOOGLE_SIGNIN_TEST_EMAILS'):
     os.environ.pop(key, None)
 import server
 

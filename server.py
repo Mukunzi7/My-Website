@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse, urlencode, urljoin
 import pg_compat
 import private_storage
 import growth_content
+import google_oauth
 
 DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,) + ((pg_compat.psycopg.IntegrityError,) if pg_compat.psycopg else ())
 DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
@@ -38,7 +39,7 @@ UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", str(ROOT / "uploads")))
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 APP_NAME = "70Scholar"
-APP_VERSION = "v28-student-growth"
+APP_VERSION = "v29-users-google-exams"
 # A small, static collection avoids third-party requests on every page view.
 # Text is the public-domain World English Bible Protestant edition, as published
 # by eBible.org; each passage retains a link to the original chapter and verse.
@@ -81,6 +82,7 @@ AUTO_SYNC_INTERVAL_SECONDS = 1800
 # Pages reachable without an account. Everything else requires sign-in.
 PUBLIC_GET_PATHS = {"/", "/login", "/signup", "/verify-email", "/forgot-password",
                     "/reset-password", "/robots.txt", "/sitemap.xml", "/version", "/slide-image", "/favicon.ico",
+                    '/auth/google/start', '/auth/google/callback',
                     GOOGLE_VERIFICATION_PATH, *growth_content.PUBLIC_CONTENT_PATHS}
 PUBLIC_POST_PATHS = {"/login", "/signup", "/verify-email", "/forgot-password", "/reset-password"}
 ACCOUNT_TYPES = ["Student", "Parent / Guardian", "Teacher / Mentor", "Employer / Organisation", "Other"]
@@ -122,13 +124,34 @@ PREUNI_COURSES = [
     {"title":"Physics & Chemistry Bridge","category":"Pre-university","level":"Secondary → University","duration":"10 weeks","summary":"Core lab concepts and problem solving for engineering and health-science applicants.","topics":["Mechanics","Electricity","Stoichiometry","Lab reporting"]},
     {"title":"University Application Masterclass","category":"Pre-university","level":"Final-year students","duration":"4 weeks","summary":"Personal statements, choosing courses, references, and building a portfolio that stands out.","topics":["Personal statement","Course selection","Portfolio","References"]},
 ]
+# Direct links to exam providers, not 70Scholar-hosted courses or enrolments.
+# AP and IB exams may require registration through a school; A-Level awarding
+# bodies differ, so identify each board instead of pretending there is one.
 EXAM_PREP = [
-    {"title":"SAT","category":"University entrance exam","level":"International","duration":"Self-paced","summary":"Evidence-based reading, writing and maths for US undergraduate applications.","topics":["Reading","Writing & Language","Math","Practice tests"]},
-    {"title":"ACT","category":"University entrance exam","level":"International","duration":"Self-paced","summary":"English, mathematics, reading and science reasoning practice for US admissions.","topics":["English","Math","Reading","Science"]},
-    {"title":"IELTS / TOEFL","category":"English proficiency","level":"International","duration":"6–12 weeks","summary":"Listening, reading, writing and speaking preparation for English-taught universities.","topics":["Listening","Reading","Writing","Speaking"]},
-    {"title":"AP / IB / A-Level revision","category":"School-leaving exams","level":"Secondary","duration":"Term-based","summary":"Structured revision plans, past papers and marking-scheme practice.","topics":["Past papers","Revision plan","Exam technique","Mark schemes"]},
-    {"title":"University aptitude & entrance tests","category":"Admissions test","level":"Varies","duration":"8 weeks","summary":"Problem solving, critical thinking and timed practice for competitive programmes.","topics":["Critical thinking","Numerical reasoning","Timed practice","Mock exams"]},
-    {"title":"Scholarship aptitude tests","category":"Scholarship selection","level":"Varies","duration":"6 weeks","summary":"Quantitative and verbal reasoning practice common in scholarship screening tests.","topics":["Quantitative reasoning","Verbal reasoning","Essay writing","Interviews"]},
+    {'title':'SAT', 'category':'University entrance', 'provider':'College Board',
+     'summary':'Official SAT dates, test centres, fees and registration.',
+     'url':'https://satsuite.collegeboard.org/sat/registration'},
+    {'title':'ACT', 'category':'University entrance', 'provider':'ACT',
+     'summary':'Official registration information for testing outside the United States.',
+     'url':'https://global.act.org/content/global/en/products-and-services/the-act-non-us/registration.html'},
+    {'title':'IELTS', 'category':'English language', 'provider':'IELTS',
+     'summary':'Official information about choosing and booking an IELTS test.',
+     'url':'https://ielts.org/take-a-test/booking-your-test'},
+    {'title':'TOEFL iBT', 'category':'English language', 'provider':'ETS',
+     'summary':'Official instructions for registering for the TOEFL iBT test.',
+     'url':'https://www.ets.org/toefl/test-takers/ibt/register/how-to-register.html'},
+    {'title':'AP exams', 'category':'School examinations', 'provider':'College Board',
+     'summary':'Official AP class and exam registration guidance. Ask your AP coordinator about registration.',
+     'url':'https://apstudents.collegeboard.org/how-to-join-ap-class-section'},
+    {'title':'IB Diploma Programme', 'category':'School examinations', 'provider':'International Baccalaureate',
+     'summary':'Official IB assessment information. IB schools register their students for examinations.',
+     'url':'https://ibo.org/programmes/diploma-programme/assessment-and-exams/'},
+    {'title':'Cambridge International AS & A Level', 'category':'School examinations', 'provider':'Cambridge International',
+     'summary':'Official Cambridge International qualifications and assessment information.',
+     'url':'https://www.cambridgeinternational.org/programmes-and-qualifications/cambridge-advanced/cambridge-international-as-and-a-levels/'},
+    {'title':'Pearson Edexcel International A Level', 'category':'School examinations', 'provider':'Pearson',
+     'summary':'Official Pearson Edexcel International A Level qualifications information.',
+     'url':'https://qualifications.pearson.com/en/qualifications/edexcel-international-advanced-levels.html'},
 ]
 
 def choose_app_base_url(env=None):
@@ -155,6 +178,14 @@ BREVO_FROM = os.environ.get("BREVO_FROM", "").strip()
 # Explicit selection is required for Brevo. An unset selector preserves the
 # existing Bird-then-SMTP behavior. A bad or incomplete choice fails closed.
 EMAIL_PROVIDER = os.environ.get("EMAIL_PROVIDER", "").strip().lower()
+# Optional server-only credentials. Never send the secret to a browser or log.
+# Explicit enablement and an optional test allowlist let the owner stage setup.
+GOOGLE_SIGNIN_ENABLED = os.environ.get('GOOGLE_SIGNIN_ENABLED', '').strip().lower() == 'true'
+GOOGLE_CLIENT_ID = os.environ.get('GOOGLE_CLIENT_ID', '').strip()
+GOOGLE_CLIENT_SECRET = os.environ.get('GOOGLE_CLIENT_SECRET', '').strip()
+GOOGLE_SIGNIN_TEST_EMAILS = os.environ.get('GOOGLE_SIGNIN_TEST_EMAILS', '').strip()
+GOOGLE_STATE_COOKIE = 'scholar_google_state'
+GOOGLE_FLOW_SECONDS = 600
 HELPLINE_PHONE = os.environ.get("HELPLINE_PHONE", "+250 783 958 599").strip()
 HELPLINE_EMAIL = os.environ.get("HELPLINE_EMAIL", "honoremukunzi6@gmail.com").strip()
 
@@ -219,6 +250,28 @@ def is_public_https_url(value: str) -> bool:
                         for label in labels))
     except (TypeError, ValueError, UnicodeError):
         return False
+
+
+def google_test_allowlist():
+    """None = invalid configuration; empty = public; otherwise exact test emails."""
+    if not GOOGLE_SIGNIN_TEST_EMAILS:
+        return frozenset()
+    addresses = [part.strip().lower() for part in GOOGLE_SIGNIN_TEST_EMAILS.split(',')]
+    if (len(addresses) > 100 or any(len(address) > 180 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', address)
+                                   for address in addresses)):
+        return None
+    return frozenset(addresses)
+
+
+def google_signin_ready() -> bool:
+    # Require an explicit switch and operator-controlled HTTPS root, never Host.
+    return (GOOGLE_SIGNIN_ENABLED and is_public_https_url(APP_BASE_URL) and
+            google_test_allowlist() is not None and
+            google_oauth.valid_client_settings(GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET))
+
+
+def google_redirect_uri() -> str:
+    return APP_BASE_URL.rstrip('/') + '/auth/google/callback'
 
 
 def email_setup_diagnostics() -> dict:
@@ -654,6 +707,21 @@ def init_db() -> None:
             created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
             consent_attested INTEGER NOT NULL CHECK (consent_attested=1),
             verified_attested INTEGER NOT NULL CHECK (verified_attested=1));
+        -- Google identities are bound by the stable provider subject, never by
+        -- email alone. Existing sessions/accounts are not modified by migration.
+        CREATE TABLE IF NOT EXISTS google_identities(
+            subject TEXT PRIMARY KEY, user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+            email_snapshot TEXT NOT NULL, created_at TEXT NOT NULL,
+            origin TEXT NOT NULL CHECK (origin IN ('google_signup','linked_existing')));
+        CREATE TABLE IF NOT EXISTS google_session_proofs(
+            token_hash TEXT PRIMARY KEY REFERENCES sessions(token_hash) ON DELETE CASCADE,
+            subject TEXT NOT NULL REFERENCES google_identities(subject) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS google_auth_states(
+            state_hash TEXT PRIMARY KEY, verifier TEXT NOT NULL, nonce TEXT NOT NULL,
+            flow TEXT NOT NULL CHECK (flow IN ('login','link')),
+            bound_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+            bound_session_hash TEXT NOT NULL DEFAULT '', expires_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS google_auth_states_expiry ON google_auth_states(expires_at);
         CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_unique ON users(lower(email));''')
         # Lightweight migrations for older local SQLite files.
         for col, ddl in {
@@ -1227,11 +1295,12 @@ def page_shell(title: str, body: str, user: sqlite3.Row | None = None, active: s
         else:
             avatar = f"<img src='/static/images/default-avatar.svg?v={APP_VERSION}' alt='Profile picture'>"
         profile_link = f"<a class='nav-profile {'is-active' if active=='account' else ''}' href='/account' aria-label='Account settings'>{avatar}</a><span class='nav-username'>{e(user['name'].split()[0])}</span>"
-        admin_link = f"<a class='nav-link {'is-active' if active=='admin' else ''}' href='/admin'>Admin</a>" if is_admin(user) else ''
+        admin_link = (f"<a class='nav-link {'is-active' if active=='admin' else ''}' href='/admin'>Admin</a>"
+                      f"<a class='nav-link {'is-active' if active=='users' else ''}' href='/admin/users'>Users</a>") if is_admin(user) else ''
         nav_auth = f"""<a class="nav-link {'is-active' if active=='dashboard' else ''}" href="/dashboard">Dashboard</a><a class="nav-link {'is-active' if active=='workspace' else ''}" href="/workspace">Workspace</a><a class="nav-link {'is-active' if active=='messages' else ''}" href="/messages">Messages</a><a class="nav-link {'is-active' if active=='submit' else ''}" href="/submit">Add opportunity</a><a class="nav-link {'is-active' if active=='account' else ''}" href="/account">Account</a>{admin_link}{profile_link}<form class="logout-form" action="/logout" method="post"><input type="hidden" name="csrf" value="{e(user['csrf'])}"><button>Log out</button></form>"""
     else:
         nav_auth = "<a class='nav-link' href='/login'>Log in</a><a class='pill small' href='/signup'>Create account</a>"
-    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>{e(full_title)}</title><meta name="description" content="{e(description)}">{social_meta}<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,wght@0,300;0,500;0,600;1,400;1,500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet"><link rel="icon" type="image/png" sizes="192x192" href="/static/favicon.png?v={APP_VERSION}"><link rel="shortcut icon" href="/favicon.ico?v={APP_VERSION}"><link rel="stylesheet" href="/static/styles.css?v={APP_VERSION}"></head><body><header class="site-header"><a href="/" class="logo">{logo}</a><nav class="top-nav" aria-label="Primary navigation"><a class="nav-link {'is-active' if active=='opportunities' else ''}" href="/opportunities">Opportunities</a><a class="nav-link {'is-active' if active=='competitions' else ''}" href="/competitions">Competitions</a><a class="nav-link {'is-active' if active=='courses' else ''}" href="/courses">Courses</a><a class="nav-link {'is-active' if active=='exams' else ''}" href="/exams">Exam prep</a><a class="nav-link {'is-active' if active=='programs' else ''}" href="/programs">Programs</a><a class="nav-link {'is-active' if active=='guides' else ''}" href="/guides">Student guides</a><a class="nav-link {'is-active' if active=='marketplace' else ''}" href="/marketplace">Marketplace</a>{nav_auth}</nav><span class="mobile-nav-hint">Swipe the menu for more →</span></header><main>{body}</main><footer class="footer"><div class="logo">{logo}</div><p>{APP_TAGLINE}</p>
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>{e(full_title)}</title><meta name="description" content="{e(description)}">{social_meta}<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,wght@0,300;0,500;0,600;1,400;1,500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet"><link rel="icon" type="image/png" sizes="192x192" href="/static/favicon.png?v={APP_VERSION}"><link rel="shortcut icon" href="/favicon.ico?v={APP_VERSION}"><link rel="stylesheet" href="/static/styles.css?v={APP_VERSION}"></head><body><header class="site-header"><a href="/" class="logo">{logo}</a><nav class="top-nav" aria-label="Primary navigation"><a class="nav-link {'is-active' if active=='opportunities' else ''}" href="/opportunities">Opportunities</a><a class="nav-link {'is-active' if active=='competitions' else ''}" href="/competitions">Competitions</a><a class="nav-link {'is-active' if active=='courses' else ''}" href="/courses">Courses</a><a class="nav-link {'is-active' if active=='exams' else ''}" href="/exams">Exams</a><a class="nav-link {'is-active' if active=='programs' else ''}" href="/programs">Programs</a><a class="nav-link {'is-active' if active=='guides' else ''}" href="/guides">Student guides</a><a class="nav-link {'is-active' if active=='marketplace' else ''}" href="/marketplace">Marketplace</a>{nav_auth}</nav><span class="mobile-nav-hint">Swipe the menu for more →</span></header><main>{body}</main><footer class="footer"><div class="logo">{logo}</div><p>{APP_TAGLINE}</p>
     <div class="helpline"><span class="helpline-label">Need help?</span>
       <div class="helpline-contacts">
         <a class="helpline-phone" href="tel:{e(phone_link)}"><svg class="contact-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7l.3 1.8a2 2 0 0 1-.6 1.8L7.5 8.6a16 16 0 0 0 7.9 7.9l1.3-1.3a2 2 0 0 1 1.8-.6l1.8.3a2 2 0 0 1 1.7 2z"/></svg> {e(HELPLINE_PHONE)}</a>
@@ -1429,7 +1498,7 @@ def render_extra_features(opportunity_count: int) -> str:
         <a class="feature-tile" href="/opportunities"><span class="feature-icon">🔎</span><h3>Opportunity finder</h3><p>Search by country, level, field and deadline. Save what fits.</p></a>
         <a class="feature-tile" href="/competitions"><span class="feature-icon">🏆</span><h3>Competitions</h3><p>Explore international competitions, olympiads and hackathons.</p></a>
         <a class="feature-tile" href="/courses"><span class="feature-icon">📚</span><h3>Pre-university courses</h3><p>Explore course topics to help plan your preparation.</p></a>
-        <a class="feature-tile" href="/exams"><span class="feature-icon">📝</span><h3>Exam preparation</h3><p>Practice plans for the tests that unlock university offers.</p></a>
+        <a class="feature-tile" href="/exams"><span class="feature-icon">📝</span><h3>Official exam links</h3><p>Find the exam provider’s own information and registration pages.</p></a>
         <a class="feature-tile" href="/submit"><span class="feature-icon">➕</span><h3>Community submissions</h3><p>Add a scholarship or competition and help other students find it.</p></a>
         <a class="feature-tile" href="/marketplace"><span class="feature-icon">🚀</span><h3>Project marketplace</h3><p>Submit a project for review and seek support.</p></a>
         <a class="feature-tile" href="/signup"><span class="feature-icon">🔐</span><h3>Your private workspace</h3><p>Drafts, uploads, saved listings and messages in one place.</p></a>
@@ -1438,11 +1507,11 @@ def render_extra_features(opportunity_count: int) -> str:
       <div class="trust-stat"><strong data-count="{opportunity_count}">{opportunity_count}</strong><span>opportunities and competitions listed</span></div>
       <div class="trust-stat"><strong data-count="{len(FEATURED_PROGRAMS)}">{len(FEATURED_PROGRAMS)}</strong><span>featured programmes</span></div>
       <div class="trust-stat"><strong data-count="{len(PREUNI_COURSES)}">{len(PREUNI_COURSES)}</strong><span>pre-university courses</span></div>
-      <div class="trust-stat"><strong data-count="{len(EXAM_PREP)}">{len(EXAM_PREP)}</strong><span>exam prep tracks</span></div>
+      <div class="trust-stat"><strong data-count="{len(EXAM_PREP)}">{len(EXAM_PREP)}</strong><span>official exam links</span></div>
     </div></section>
     <section class="faq-section"><div class="faq-inner"><p class="eyebrow eyebrow-dark">Good to know</p><h2>Questions students ask us.</h2>
-      <details class="faq-item"><summary>Do I need an account to see opportunities?</summary><p>Yes. Create a free account or log in to browse opportunities, courses, exam prep, the marketplace and your workspace. The homepage, student guides and trust information are open to everyone.</p></details>
-      <details class="faq-item"><summary>Are the courses and exam prep free?</summary><p>Joining a course or exam track is free and records your interest. The pages currently show topic outlines rather than full lessons or practice materials.</p></details>
+      <details class="faq-item"><summary>Do I need an account to see opportunities?</summary><p>Yes. Create a free account or log in to browse opportunities, courses, official exam links, the marketplace and your workspace. The homepage, student guides and trust information are open to everyone.</p></details>
+      <details class="faq-item"><summary>Are courses and exams free?</summary><p>The course pages show topic outlines rather than full lessons. Exam links go to the official providers, who set their own fees and registration rules.</p></details>
       <details class="faq-item"><summary>Can I add an opportunity?</summary><p>Yes. Use “Add opportunity” after signing in. Your submission stays private until the admin approves it.</p></details>
       <details class="faq-item"><summary>How does project funding work?</summary><p>When the owner configures a payment link, supporters can use it to pay the owner. The owner reviews payment records and separately decides whether and how to support project creators. A link visit alone does not confirm a payment.</p></details>
       <details class="faq-item"><summary>Are projects reviewed?</summary><p>Yes. New projects and later changes are reviewed by the owner before they appear in the marketplace.</p></details>
@@ -1470,24 +1539,18 @@ def render_courses(user, msg: str = ""):
     return page_shell("Pre-university courses", body, user, "courses")
 
 def render_exams(user, msg: str = ""):
-    cards = "".join([
-        hover_card(
-            f"""<article class="course-card exam-card"><span class="tag">{e(c['category'])}</span><h3>{e(c['title'])}</h3>
-            <p class="provider">{e(c['level'])} · {e(c['duration'])}</p><p>{e(c['summary'])}</p>
-            <ul class="check-list">{''.join(f'<li>{e(t)}</li>' for t in c['topics'])}</ul>
-            <form method="post" action="/course/enrol" class="inline-form">
-            <input type="hidden" name="csrf" value="{e(user['csrf'])}">
-            <input type="hidden" name="course_key" value="{e(c['title'])}">
-            <input type="hidden" name="kind" value="exam">
-            <button class="cta-primary slim" type="submit">Start preparing</button></form></article>""",
-            f"{c['title']}: {c['summary']} Level: {c['level']}. Duration: {c['duration']}. Focus areas: " + ", ".join(c['topics']) + ".",
-            "course-wrap") for c in EXAM_PREP
-    ])
-    body = f"""<section class="page-hero compact"><p class="eyebrow">Exam preparation</p>
-      <h1>Walk into the exam ready.</h1><p>Structured preparation for university entrance exams, English proficiency tests and scholarship selection.</p></section>
-      <section class="panel-section">{flash(msg,'success') if msg else ''}
-      <div class="course-grid">{cards}</div></section>"""
-    return page_shell("Exam preparation", body, user, "exams")
+    cards = ''.join(
+        f'''<article class="course-card exam-card"><span class="tag">{e(c['category'])}</span>
+        <h3>{e(c['title'])}</h3><p class="provider">{e(c['provider'])}</p><p>{e(c['summary'])}</p>
+        <a class="cta-primary slim" href="{e(c['url'])}" target="_blank" rel="noopener noreferrer">Visit official exam site ↗</a></article>'''
+        for c in EXAM_PREP
+    )
+    body = f'''<section class="page-hero compact"><p class="eyebrow">Official exam links</p>
+      <h1>Find the official exam site.</h1><p>Choose an exam to visit its provider directly. 70Scholar does not register you for these exams.</p></section>
+      <section class="panel-section">{flash(msg,'info') if msg else ''}
+      <p class="filter-hint">The provider sets dates, availability, requirements and fees. Check its current information before paying or applying. Some school exams are arranged through a coordinator.</p>
+      <div class="course-grid">{cards}</div><p class="filter-hint">University- and scholarship-specific aptitude tests have no single official site. Check the relevant university or scholarship organiser directly.</p></section>'''
+    return page_shell("Official exam links", body, user, "exams")
 
 def render_programs(user):
     # The featured view and the main catalogue share the same checked dates.
@@ -1595,7 +1658,10 @@ def render_auth(mode: str, msg: str = "", next_url: str = ""):
     password = password_control('Password', 'signup-password' if is_signup else 'login-password', 'password',
                                 'new-password' if is_signup else 'current-password', 8,
                                 'At least 8 characters', show_required=True)
-    body = f"""<section class="auth-wrap"><form class="auth-card" method="post" action="{action}"><p class="eyebrow eyebrow-dark">Secure workspace</p><h1>{title}</h1>{flash(msg,'error') if msg else ''}{hidden_next}{extra}<label>Email <span class='req'>*</span><input required type="email" name="email" autocomplete="email" placeholder="you@example.com"></label>{email_hint}{password}<button class="cta-primary auth-button" type="submit">{title}</button>{forgot}<p class="muted">{switch}</p></form></section>"""
+    google_button = ("<div class='google-auth'><a class='google-signin' href='/auth/google/start' rel='nofollow' aria-label='Sign in with Google'>"
+                     "<img src='/static/images/google-signin.png' width='180' height='40' alt=''></a>"
+                     "<p class='form-hint'>Google handles sign-in. Existing accounts must be connected from Account settings first.</p></div>" if google_signin_ready() else '')
+    body = f"""<section class="auth-wrap"><form class="auth-card" method="post" action="{action}"><p class="eyebrow eyebrow-dark">Secure workspace</p><h1>{title}</h1>{flash(msg,'error') if msg else ''}{google_button}{hidden_next}{extra}<label>Email <span class='req'>*</span><input required type="email" name="email" autocomplete="email" placeholder="you@example.com"></label>{email_hint}{password}<button class="cta-primary auth-button" type="submit">{title}</button>{forgot}<p class="muted">{switch}</p></form></section>"""
     return page_shell(title, body, None)
 
 def render_notice(title: str, message: str, user=None):
@@ -1622,8 +1688,21 @@ def render_reset_password(token: str, msg: str = ""):
 
 def render_account(user, msg=""):
     proof = 'code' if selected_email_provider() == 'brevo' else 'link'
-    email_status = ("<p class='muted'>Email verified.</p>" if user['email_verified'] else
-        f"<p class='muted'>Your email is not verified. You have access because the owner granted it.</p><form method='post' action='/account/verify-email' class='builder-form'><input type='hidden' name='csrf' value='{e(user['csrf'])}'><button class='ghost-button' type='submit'>Send a verification {proof}</button></form>")
+    access_explanation = ('You have access because the owner granted it.' if user['admin_approved'] else
+        'You signed in with Google; 70Scholar has not independently verified this email address.')
+    email_status = ("<p class='muted'>Email verified by 70Scholar.</p>" if user['email_verified'] else
+        f"<p class='muted'>Your email is not independently verified. {e(access_explanation)}</p><form method='post' action='/account/verify-email' class='builder-form'><input type='hidden' name='csrf' value='{e(user['csrf'])}'><button class='ghost-button' type='submit'>Send a verification {proof}</button></form>")
+    if user['google_linked']:
+        google_panel = "<h2>Google sign-in</h2><p class='muted'>A Google account is connected. Your Google password is never collected by 70Scholar.</p>"
+    elif google_signin_ready():
+        google_panel = (f"<h2>Google sign-in</h2><p class='muted'>Connect a Google account with the same email. "
+            "This requires your current 70Scholar sign-in and does not merge accounts automatically. "
+            "Your existing account's verification or owner-grant requirement still applies.</p>"
+            f"<form method='post' action='/account/google/connect' class='builder-form'><input type='hidden' name='csrf' value='{e(user['csrf'])}'>"
+            "<button class='google-signin' type='submit' aria-label='Sign in with Google to connect your account'>"
+            "<img src='/static/images/google-signin.png' width='180' height='40' alt=''></button></form>")
+    else:
+        google_panel = ''
     photo = user["profile_photo_url"] if "profile_photo_url" in user.keys() else ""
     if photo:
         avatar = f"<img src='{e(photo)}' alt='Profile photo'>"
@@ -1655,10 +1734,12 @@ def render_account(user, msg=""):
         <form method='post' action='/account/password' class='builder-form'>
           <input type='hidden' name='csrf' value='{e(user['csrf'])}'>
           <h2>Change password</h2>
+          {"<p class='form-hint'>If you joined using Google and never set a 70Scholar password, do not enter your Google password here. Verify your email and use Forgot password when email delivery is available.</p>" if user['google_linked'] else ''}
           {password_control('Current password', 'account-current-password', 'current_password', 'current-password')}
           {password_control('New password', 'account-new-password', 'new_password', 'new-password', 8)}
           <button class='cta-primary' type='submit'>Update password</button>
         </form>
+        {f"<hr class='soft-divider'>{google_panel}" if google_panel else ''}
       </div>
     </section>
     """
@@ -1848,7 +1929,9 @@ def render_dashboard(user):
     reminder_cards = [f"<li><strong>{e(o['title'])}</strong><span>{e(tracker_reminder(o))}</span></li>" for o in saved if tracker_reminder(o)]
     pledge_cards = [f"<li>{money(pl['amount'])} for <a href='/project?id={pl['project_id']}'>{e(redact_public_text(pl['title'], names))}</a><span>{e(pl['status'].replace('_',' '))}</span></li>" for pl in pledges]
     inbox_cards = [f"<li><a href='/project?id={m['project_id']}'>{e(redact_public_text(m['title'], names))}</a><span>Community member: {e(redact_public_text(m['message'][:100], names))}</span></li>" for m in inbox]
-    access_note = "Email verified" if user['email_verified'] else "Access granted by the owner; email not yet verified"
+    access_note = ('Email verified' if user['email_verified'] else
+        'Access granted by the owner; email not yet verified' if user['admin_approved'] else
+        'Signed in with Google; email not independently verified by 70Scholar')
     body = f"""<section class='page-hero compact dashboard-hero'><p class='eyebrow'>Welcome back</p><h1>Continue your unfinished work.</h1><p>Your saved opportunities, drafts, uploads and funding activity live here.</p><a href='/workspace' class='cta-primary'>Open builder workspace →</a></section>
     <section class='dashboard-grid'><div class='flash info'>{e(access_note)}.</div><div class='dash-panel large'><div class='panel-head'><h2>Your projects</h2><a href='/workspace'>New project</a></div><div class='mini-grid'>{''.join(project_cards) if project_cards else '<p class="empty">No drafts yet. Start one in the workspace.</p>'}</div></div>
     <div class='dash-panel'><h2>Saved opportunities</h2><ul class='clean-list'>{''.join(saved_opportunities) if saved_opportunities else '<li>No saved opportunities yet.</li>'}</ul></div>
@@ -2117,9 +2200,9 @@ def render_admin(user, msg='', query=None, msg_kind='success'):
         def count(sql, params=()): return conn.execute(sql,params).fetchone()['n']
         stats={
           'Total users':count("SELECT COUNT(*) n FROM users WHERE email<>'demo@70scholar.local'"),
-          'Active (7 days)':count("SELECT COUNT(*) n FROM users WHERE email<>'demo@70scholar.local' AND banned=0 AND (email_verified=1 OR admin_approved=1) AND last_active>=?",(cutoff,)),
+          'Active (7 days)':count("SELECT COUNT(*) n FROM users WHERE email<>'demo@70scholar.local' AND banned=0 AND (email_verified=1 OR admin_approved=1 OR EXISTS (SELECT 1 FROM google_identities gi WHERE gi.user_id=users.id AND gi.origin='google_signup')) AND last_active>=?",(cutoff,)),
           'Unverified emails':count("SELECT COUNT(*) n FROM users WHERE email<>'demo@70scholar.local' AND email_verified=0"),
-          'Awaiting access':count("SELECT COUNT(*) n FROM users WHERE email<>'demo@70scholar.local' AND email_verified=0 AND admin_approved=0 AND banned=0"),
+          'Awaiting access':count("SELECT COUNT(*) n FROM users WHERE email<>'demo@70scholar.local' AND email_verified=0 AND admin_approved=0 AND banned=0 AND NOT EXISTS (SELECT 1 FROM google_identities gi WHERE gi.user_id=users.id AND gi.origin='google_signup')"),
           'Blocked accounts':count("SELECT COUNT(*) n FROM users WHERE email<>'demo@70scholar.local' AND banned=1"),
           'Pending projects':count("SELECT COUNT(*) n FROM projects WHERE status='pending_review'"),
           'Open message flags':count("SELECT COUNT(*) n FROM message_incidents WHERE status='open'"),
@@ -2127,7 +2210,9 @@ def render_admin(user, msg='', query=None, msg_kind='success'):
         total_user_rows=count('SELECT COUNT(*) n FROM users')
         user_pages=max(1,math.ceil(total_user_rows/50))
         user_page=max(1,min(requested_user_page,user_pages))
-        users=conn.execute('SELECT * FROM users ORDER BY id DESC LIMIT 50 OFFSET ?',((user_page-1)*50,)).fetchall()
+        users=conn.execute('''SELECT u.*, CASE WHEN EXISTS (SELECT 1 FROM google_identities gi
+            WHERE gi.user_id=u.id AND gi.origin='google_signup') THEN 1 ELSE 0 END AS google_signup
+            FROM users u ORDER BY u.id DESC LIMIT 50 OFFSET ?''',((user_page-1)*50,)).fetchall()
         pending_projects=conn.execute("SELECT p.*,u.name maker_name,u.email maker_email FROM projects p JOIN users u ON u.id=p.user_id WHERE p.status='pending_review' ORDER BY p.updated_at DESC").fetchall()
         pending_assets={p['id']:conn.execute('SELECT id,filename,mime,size FROM assets WHERE project_id=? ORDER BY id DESC',(p['id'],)).fetchall() for p in pending_projects}
         projects=conn.execute('SELECT p.*,u.name maker_name FROM projects p JOIN users u ON u.id=p.user_id ORDER BY p.updated_at DESC LIMIT 250').fetchall()
@@ -2155,12 +2240,12 @@ def render_admin(user, msg='', query=None, msg_kind='success'):
     user_rows=''
     for u in users:
         protected=u['email'].lower()==OWNER_ADMIN_EMAIL
-        access=('Blocked' if u['banned'] else 'Manual grant' if u['admin_approved'] else 'Verified email' if u['email_verified'] else 'Awaiting access')
+        access=('Blocked' if u['banned'] else 'Manual grant' if u['admin_approved'] else 'Verified email' if u['email_verified'] else 'Google sign-in' if u['google_signup'] else 'Awaiting access')
         role_options=''.join(f"<option value='{r}' {'selected' if u['role']==r else ''}>{r}</option>" for r in ('student','maker','moderator'))
         role_form=(f"<form method='post' action='/admin/user/role' class='table-form'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='user_id' value='{u['id']}'><select name='role'>{role_options}</select><button class='ghost-button'>Save role</button></form>" if not protected else 'Owner admin')
         buttons=(f"<button name='action' value='grant' class='ghost-button'>Grant access</button><button name='action' value='revoke' class='ghost-button'>Revoke grant</button><button name='action' value='{'unban' if u['banned'] else 'ban'}' class='ghost-button'>{'Unblock' if u['banned'] else 'Block'}</button><button name='action' value='reset' class='ghost-button'>Reset password</button><button name='action' value='delete' class='ghost-button danger'>Delete</button>" if not protected else '')
         actions=f"<form method='post' action='/admin/user/action' class='table-form'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='user_id' value='{u['id']}'>{buttons}</form>"
-        user_rows+=f"<tr><td>{u['id']}</td><td>{e(u['name'])}</td><td>{e(u['email'])}<br>{e(u['phone'] or 'No phone on older account')}</td><td>{'Verified' if u['email_verified'] else 'Unverified'}</td><td>{access}<br><small>{e(u['ban_reason'])}</small></td><td>{e((u['last_active'] or '')[:10] or 'Never')}</td><td>{role_form}</td><td>{actions}</td></tr>"
+        user_rows+=f"<tr id='user-{u['id']}'><td>{u['id']}</td><td><a href='/admin/user?id={u['id']}'>{e(u['name'])}</a></td><td>{e(u['email'])}<br>{e(u['phone'] or 'No phone on older account')}</td><td>{'Verified' if u['email_verified'] else 'Unverified'}</td><td>{access}<br><small>{e(u['ban_reason'])}</small></td><td>{e((u['last_active'] or '')[:10] or 'Never')}</td><td>{role_form}</td><td>{actions}</td></tr>"
     pending_rows=''
     for p in pending_projects:
         files=pending_assets[p['id']]
@@ -2210,8 +2295,9 @@ def render_admin(user, msg='', query=None, msg_kind='success'):
     <div class='dash-panel wide' id='student-stories-admin'><h2>Student stories</h2><p class='muted'>Only share a genuine story after checking it and obtaining the person's permission, plus any required parent or guardian permission for a minor. Do not include names, contact details or other identifying information. Automated checks cannot catch everything. Stories appear publicly on the homepage and trust page.</p><form method='post' action='/admin/story/add' class='builder-form'><input type='hidden' name='csrf' value='{csrf}'><label>Anonymous story<textarea name='story' rows='4' minlength='20' maxlength='600' required placeholder='Write a short, verified experience without names or contact details.'></textarea></label><label class='admin-review-note'><input type='checkbox' name='verified' value='1' required> I checked that this story is genuine and accurate.</label><label class='admin-review-note'><input type='checkbox' name='consent' value='1' required> I have permission to publish it, including any required guardian permission.</label><button class='cta-primary slim' type='submit'>Publish anonymous story</button></form><div class='mini-grid'>{story_rows or '<p class="empty">No student stories have been published.</p>'}</div></div>
     <h2 class='admin-group-title' id='automation'>3 · Automation &amp; imports</h2><div class='dash-panel'><h2>Automatic opportunity posting</h2><p class='muted'>Imports from saved sources; verify deadlines. Auto-import is {'ON' if auto_on else 'OFF'}.</p><form method='post' action='/admin/auto-sync' class='table-form'><input type='hidden' name='csrf' value='{csrf}'><input type='hidden' name='enabled' value='{'0' if auto_on else '1'}'><button class='ghost-button'>Turn {'off' if auto_on else 'on'} auto-import</button></form><form method='post' action='/admin/sync' class='table-form'><input type='hidden' name='csrf' value='{csrf}'><button class='cta-primary slim'>Sync now</button></form><ul class='clean-list'>{log_rows or '<li>No syncs yet.</li>'}</ul></div>
     <div class='dash-panel'><h2>Auto-import &amp; source links</h2><form method='post' action='/admin/source/add' class='builder-form'><input type='hidden' name='csrf' value='{csrf}'><label>Add a feed or webpage link<input name='url' type='url' placeholder='https://example.com/feed' required></label><button class='cta-primary slim'>Save link</button></form><form method='post' action='/admin/source/fetch' class='builder-form'><input type='hidden' name='csrf' value='{csrf}'><label>Fetch a one-off link<input name='url' type='url' required></label><button class='ghost-button'>Fetch now</button></form><ul class='clean-list admin-source-list'>{source_rows or '<li>No saved sources.</li>'}</ul></div>
-    <h2 class='admin-group-title' id='people'>4 · People &amp; records</h2><div class='dash-panel wide'><h2>User controls</h2><p class='muted'>Active = signed-in activity in the last 7 days. Email verification and a manual access grant are separate.</p><div class='user-pagination'>{user_pagination}</div><div class='table-wrap'><table><thead><tr><th>ID</th><th>Name</th><th>Private email / phone</th><th>Email proof</th><th>Access</th><th>Last active</th><th>Role</th><th>Actions</th></tr></thead><tbody>{user_rows}</tbody></table></div></div>
+    <h2 class='admin-group-title' id='people'>4 · People &amp; records</h2><div class='dash-panel wide'><h2>User controls</h2><p class='muted'>Active = signed-in activity in the last 7 days. Email verification and a manual access grant are separate.</p><p><a href='/admin/users'>Open the separate Users section →</a></p><div class='user-pagination'>{user_pagination}</div><div class='table-wrap'><table><thead><tr><th>ID</th><th>Name</th><th>Private email / phone</th><th>Email proof</th><th>Access</th><th>Last active</th><th>Role</th><th>Actions</th></tr></thead><tbody>{user_rows}</tbody></table></div></div>
     {render_email_setup_panel(user['csrf'])}
+    <div class='dash-panel wide'><h2>Google sign-in</h2><p class='muted'>{('Enabled for listed test emails only.' if google_test_allowlist() else 'Enabled for visitors.') + ' A real Google sign-in must be tested.' if google_signin_ready() else 'Off or incomplete. Follow the Google setup guide and keep credentials private in Render.'}</p><p class='muted'>Google redirect URI: <code class='wrap-code'>{e(google_redirect_uri())}</code></p><p class='muted'>Google sign-in does not configure account emails. Existing users connect Google from their own Account settings.</p></div>
     <div class='dash-panel wide'><h2>Recent projects</h2><div class='table-wrap'><table><thead><tr><th>ID</th><th>Title</th><th>Owner</th><th>Status</th><th>Updated</th><th>Actions</th></tr></thead><tbody>{project_rows}</tbody></table></div></div>
     <h2 class='admin-group-title' id='safety'>5 · Message safety</h2><div class='dash-panel wide'><h2>Message rules and detection</h2><p>Built-in checks prohibit contact details, names, off-platform payments, threats and harassment. Violations are suppressed and accounts automatically blocked; the owner account is exempt from blocking. Filters may miss disguised information or flag innocent wording. Review before unblocking.</p><form method='post' action='/admin/message/settings' class='builder-form'><input type='hidden' name='csrf' value='{csrf}'><label>Extra blocked phrases · one per line<textarea name='blocked_phrases' rows='4' maxlength='8000'>{e(blocked_phrases)}</textarea></label><button class='cta-primary slim'>Save phrases</button></form></div>
     <div class='dash-panel wide'><h2>Flagged messages · owner only</h2><p class='muted'>Raw flagged text is visible only here. Mark reviewed, then use User controls to unblock if appropriate.</p><div class='mini-grid'>{incident_rows or '<p class="empty">No open flags.</p>'}</div></div>
@@ -2223,10 +2309,91 @@ def render_admin(user, msg='', query=None, msg_kind='success'):
     return page_shell('Admin',body,user,'admin')
 
 
+def owner_user_avatar(item):
+    """Render only a local, access-controlled profile photo, never an external URL."""
+    photo = item['profile_photo_url'] or ''
+    allowed = rf"/uploads/profiles/user-{item['id']}-[a-f0-9]+\.(?:jpg|jpeg|png|gif|webp)"
+    if re.fullmatch(allowed, photo, re.I):
+        return f"<img src='{e(photo)}' alt='' loading='lazy'>"
+    initials = ''.join(part[0].upper() for part in (item['name'] or '').split()[:2]) or 'U'
+    return f'<span aria-hidden="true">{e(initials)}</span>'
+
+
+def owner_user_access(item):
+    if item['banned']: return 'Blocked'
+    if item['admin_approved']: return 'Owner access grant'
+    if item['email_verified']: return 'Email verified'
+    if 'google_signup' in item.keys() and item['google_signup']: return 'Google sign-in'
+    return 'Awaiting access'
+
+
+def render_owner_users(owner, query):
+    """A separate paginated directory. The caller must enforce owner access."""
+    try: requested = int(query.get('page', ['1'])[0])
+    except (TypeError, ValueError): requested = 1
+    with db() as conn:
+        total = conn.execute('SELECT COUNT(*) n FROM users').fetchone()['n']
+        pages = max(1, math.ceil(total / 24))
+        page = max(1, min(requested, pages))
+        rows = conn.execute('''SELECT u.id,u.name,u.email,u.phone,u.role,u.banned,u.email_verified,u.admin_approved,
+            u.last_active,u.profile_photo_url, CASE WHEN EXISTS
+            (SELECT 1 FROM google_identities gi WHERE gi.user_id=u.id AND gi.origin='google_signup') THEN 1 ELSE 0 END AS google_signup
+            FROM users u ORDER BY u.id DESC LIMIT 24 OFFSET ?''', ((page-1)*24,)).fetchall()
+    cards = []
+    for item in rows:
+        cards.append(f'''<article class='owner-user-card'><div class='owner-user-avatar'>{owner_user_avatar(item)}</div>
+          <div class='owner-user-summary'><h2><a href='/admin/user?id={item['id']}'>{e(item['name'])}</a></h2>
+          <p>{e(item['email'])}</p><p class='muted'>{e(owner_user_access(item))} · {e(item['role'].title())}</p>
+          <a href='/admin/user?id={item['id']}'>View private profile →</a></div></article>''')
+    previous = f"<a class='ghost-button slim' href='/admin/users?page={page-1}'>← Previous</a>" if page > 1 else ''
+    following = f"<a class='ghost-button slim' href='/admin/users?page={page+1}'>Next →</a>" if page < pages else ''
+    body = f'''<section class='page-hero compact'><p class='eyebrow'>Owner only</p><h1>Users.</h1>
+      <p>View each account and profile privately. Other members cannot see this directory.</p></section>
+      <section class='panel-section owner-users'><p>{total} account{'s' if total != 1 else ''} · <a href='/admin#people'>Manage user access in Admin →</a></p>
+      <div class='owner-user-grid'>{''.join(cards) if cards else '<p class="empty">No user accounts yet.</p>'}</div>
+      <nav class='user-pagination' aria-label='Users pagination'>{previous}<span>Page {page} of {pages}</span>{following}</nav></section>'''
+    return page_shell('Users', body, owner, 'users')
+
+
+def render_owner_user_profile(owner, user_id):
+    """Show existing profile fields to the owner only; never select secrets."""
+    if not re.fullmatch(r'[0-9]{1,18}', user_id or ''):
+        return None
+    with db() as conn:
+        item = conn.execute('''SELECT u.id,u.name,u.email,u.phone,u.role,u.account_type,u.career,u.education_level,
+            u.created_at,u.last_active,u.banned,u.email_verified,u.admin_approved,u.profile_photo_url,
+            CASE WHEN EXISTS (SELECT 1 FROM google_identities gi WHERE gi.user_id=u.id) THEN 1 ELSE 0 END AS google_linked,
+            CASE WHEN EXISTS (SELECT 1 FROM google_identities gi WHERE gi.user_id=u.id AND gi.origin='google_signup') THEN 1 ELSE 0 END AS google_signup
+            FROM users u WHERE u.id=?''', (int(user_id),)).fetchone()
+        if not item: return None
+        before = conn.execute('SELECT COUNT(*) n FROM users WHERE id>?', (item['id'],)).fetchone()['n']
+    admin_page = before // 50 + 1
+    fields = [
+        ('Name', item['name']), ('Email', item['email']), ('Phone', item['phone'] or 'Not provided'),
+        ('Account type', item['account_type'] or 'Not provided'), ('Field of interest', item['career'] or 'Not provided'),
+        ('Education level', item['education_level'] or 'Not provided'), ('Role', item['role'].title()),
+        ('Account access', owner_user_access(item)), ('Email verification', 'Verified' if item['email_verified'] else 'Not verified'),
+        ('Google sign-in', 'Connected' if item['google_linked'] else 'Not connected'),
+        ('Joined', (item['created_at'] or '')[:10] or 'Unknown'), ('Last active', (item['last_active'] or '')[:10] or 'Never'),
+    ]
+    details = ''.join(f'<div><dt>{e(label)}</dt><dd>{e(value)}</dd></div>' for label, value in fields)
+    body = f'''<section class='page-hero compact'><p class='eyebrow'>Owner-only profile</p><h1>{e(item['name'])}</h1>
+      <p>Account information is private to the account holder and you as owner.</p></section>
+      <section class='panel-section owner-profile'><p><a href='/admin/users'>← All users</a></p>
+      <div class='owner-profile-head'><div class='owner-user-avatar large'>{owner_user_avatar(item)}</div>
+      <div><h2>{e(item['name'])}</h2><p class='muted'>Account #{item['id']} · {e(owner_user_access(item))}</p></div></div>
+      <dl class='owner-profile-details'>{details}</dl>
+      <a class='cta-primary slim' href='/admin?users_page={admin_page}#user-{item['id']}'>Manage this account →</a></section>'''
+    return page_shell('User profile', body, owner, 'users')
+
+
 class ScholarHandler(BaseHTTPRequestHandler):
     server_version = "70ScholarMVP/1.0"
     def log_message(self, fmt, *args):
         message = fmt % args
+        # Google authorization codes and state are one-time secrets. Redact the
+        # entire callback query (including error responses) from request logs.
+        message = re.sub(r'(/auth/google/callback)(?:\?[^\s"\']*)?', r'\1?[redacted]', message)
         message = re.sub(r'(?i)(token=)[^&\s"\']+', r'\1[redacted]', message)
         sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), message))
     def parse_cookies(self):
@@ -2238,8 +2405,15 @@ class ScholarHandler(BaseHTTPRequestHandler):
         if not morsel: return None
         with db() as conn:
             conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_iso(),))
-            user = conn.execute("""SELECT u.*,s.csrf,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id
-                WHERE s.token_hash=? AND s.expires_at>? AND u.banned=0 AND (u.email_verified=1 OR u.admin_approved=1)""",
+            user = conn.execute("""SELECT u.*,s.csrf,s.expires_at,
+                CASE WHEN EXISTS (SELECT 1 FROM google_identities gi WHERE gi.user_id=u.id) THEN 1 ELSE 0 END AS google_linked,
+                CASE WHEN EXISTS (SELECT 1 FROM google_session_proofs gp JOIN google_identities gi ON gi.subject=gp.subject
+                    WHERE gp.token_hash=s.token_hash AND gi.user_id=u.id) THEN 1 ELSE 0 END AS google_session
+                FROM sessions s JOIN users u ON u.id=s.user_id
+                WHERE s.token_hash=? AND s.expires_at>? AND u.banned=0 AND
+                (u.email_verified=1 OR u.admin_approved=1 OR EXISTS
+                    (SELECT 1 FROM google_session_proofs gp JOIN google_identities gi ON gi.subject=gp.subject
+                     WHERE gp.token_hash=s.token_hash AND gi.user_id=u.id AND gi.origin='google_signup'))""",
                 (token_hash(morsel.value),now_iso())).fetchone()
             if user:
                 cutoff=(datetime.now(timezone.utc)-timedelta(minutes=2)).isoformat(timespec='seconds')
@@ -2247,8 +2421,10 @@ class ScholarHandler(BaseHTTPRequestHandler):
                     conn.execute('UPDATE users SET last_active=? WHERE id=?', (now_iso(),user['id']))
             return user
     def send_html(self, text, status=200, headers=None):
-        data=text.encode(); self.send_response(status); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(data))); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Cache-Control","private, no-store"); self.send_header("Referrer-Policy","strict-origin")
-        for k,v in (headers or {}).items(): self.send_header(k,v)
+        extra = dict(headers or {})
+        referrer = extra.pop('Referrer-Policy', 'strict-origin')
+        data=text.encode(); self.send_response(status); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(data))); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Cache-Control","private, no-store"); self.send_header("Referrer-Policy",referrer)
+        for k,v in extra.items(): self.send_header(k,v)
         self.end_headers(); self.wfile.write(data)
     def send_json(self, payload, status=200):
         data=json.dumps(payload).encode(); self.send_response(status); self.send_header("Content-Type","application/json"); self.send_header("Content-Length",str(len(data))); self.send_header("X-Content-Type-Options","nosniff"); self.send_header("Cache-Control","private, no-store"); self.end_headers(); self.wfile.write(data)
@@ -2338,6 +2514,8 @@ class ScholarHandler(BaseHTTPRequestHandler):
         if path == '/slide-image': return self.serve_slide_image(parse_qs(parsed.query), head=True)
         user=self.current_user()
         if not path.startswith('/static/') and path not in PUBLIC_GET_PATHS and not self.gate(user): return
+        if path in ('/admin/users', '/admin/user') and not is_admin(user):
+            self.send_response(403); self.send_header('Cache-Control','private, no-store'); self.end_headers(); return
         self.send_response(200)
         self.send_header('Content-Type','text/plain; charset=utf-8' if path=='/version' else 'text/html; charset=utf-8')
         self.send_header('X-Content-Type-Options','nosniff')
@@ -2373,6 +2551,8 @@ class ScholarHandler(BaseHTTPRequestHandler):
                 description='Learn how 70Scholar handles account privacy, owner review, project support and student stories.', public_path=path))
         if path == "/signup": return self.send_html(render_auth("signup"))
         if path == "/login": return self.send_html(render_auth("login", next_url=query.get("next", [""])[0]))
+        if path == '/auth/google/start': return self.start_google_auth('login', user)
+        if path == '/auth/google/callback': return self.handle_google_callback(query, user)
         if path == "/verify-email": return self.handle_verify_email(query)
         if path == "/forgot-password": return self.send_html(render_forgot_password())
         if path == "/reset-password": return self.send_html(render_reset_password(query.get("token", [""])[0]))
@@ -2395,7 +2575,10 @@ class ScholarHandler(BaseHTTPRequestHandler):
         if path == '/tracker':
             return self.send_html(render_tracker(user, 'Tracker updated.' if query.get('updated', [''])[0] == '1' else ''))
         if path == "/account":
-            user=self.require_user(); return None if not user else self.send_html(render_account(user))
+            user=self.require_user()
+            if not user: return None
+            message = 'Google sign-in connected to your account.' if query.get('google', [''])[0] == 'linked' else ''
+            return self.send_html(render_account(user, message))
         if path == "/messages":
             user=self.require_user(); return None if not user else self.send_html(render_messages(user))
         if path == "/workspace":
@@ -2409,6 +2592,12 @@ class ScholarHandler(BaseHTTPRequestHandler):
             if not is_admin(user): return self.send_html(render_notice('Forbidden','Owner admin only.',user),403)
             message = 'Listing check recorded.' if query.get('checked', [''])[0] == '1' else ''
             return self.send_html(render_admin_opportunities(user, query, message))
+        if path in ('/admin/users', '/admin/user'):
+            if not is_admin(user): return self.send_html(render_notice('Forbidden','Owner admin only.',user),403)
+            if path == '/admin/users': return self.send_html(render_owner_users(user, query))
+            profile = render_owner_user_profile(user, query.get('id', [''])[0])
+            if profile is None: return self.send_html(render_notice('User not found','This account could not be found.',user),404)
+            return self.send_html(profile)
         if path == "/payment/start": return self.handle_payment_start(user, query)
         if path == "/payment/success": return self.handle_payment_success(user, query)
         if path == "/marketplace": return self.send_html(render_marketplace(user))
@@ -2572,6 +2761,10 @@ class ScholarHandler(BaseHTTPRequestHandler):
         if path == "/verify-email": return self.handle_verify_email_code(self.read_form())
         if path == "/forgot-password": return self.handle_forgot_password(self.read_form())
         if path == "/reset-password": return self.handle_reset_password(self.read_form())
+        if path == '/account/google/connect':
+            form=self.read_form()
+            if not self.verify_csrf(user,form): return self.send_html(render_notice('Security check failed','Please reload and try again.',user),403)
+            return self.start_google_auth('link', user)
         if path == "/account/verify-email":
             form=self.read_form()
             if not self.verify_csrf(user,form): return self.send_html(render_notice('Security check failed','Please reload the page and try again.',user),403)
@@ -2817,17 +3010,193 @@ class ScholarHandler(BaseHTTPRequestHandler):
         if not row: return self.send_html(render_notice('Reset failed', 'That password reset link or code is invalid or expired.'), 400)
         salt, hashed=hash_password(password)
         with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
             conn.execute("UPDATE users SET salt=?, password_hash=? WHERE id=?", (salt, hashed, row["user_id"]))
             conn.execute("DELETE FROM sessions WHERE user_id=?", (row["user_id"],))
         return self.send_html(render_notice("Password reset", "Your password has been updated. Please log in with the new password."))
-    def create_session_and_redirect(self, email, location):
+    def google_cookie(self, value='', *, clear=False):
+        secure = ('; Secure' if os.environ.get('RENDER', '').lower() == 'true' or
+                  self.headers.get('X-Forwarded-Proto','').lower() == 'https' else '')
+        age = 0 if clear else GOOGLE_FLOW_SECONDS
+        return f'{GOOGLE_STATE_COOKIE}={value}; Path=/auth/google; HttpOnly; SameSite=Lax; Max-Age={age}{secure}'
+
+    def google_failure(self, message, user=None, status=400):
+        return self.send_html(render_notice('Google sign-in', message, user), status,
+            {'Set-Cookie':self.google_cookie(clear=True), 'Referrer-Policy':'no-referrer'})
+
+    def google_redirect(self, location, *, session_cookie=''):
+        self.send_response(303)
+        self.send_header('Location', location)
+        self.send_header('Cache-Control', 'private, no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Set-Cookie', self.google_cookie(clear=True))
+        if session_cookie: self.send_header('Set-Cookie', session_cookie)
+        self.end_headers()
+
+    def start_google_auth(self, flow, user):
+        if not google_signin_ready():
+            return self.google_failure('Google sign-in is not configured yet. Please use your existing sign-in method.', user, 503)
+        if flow not in ('login','link'):
+            return self.google_failure('Please try again.', user)
+        if flow == 'login' and user:
+            return self.redirect('/account')
+        if flow == 'link' and not user:
+            return self.redirect('/login')
+        session = self.parse_cookies().get(SESSION_COOKIE) if flow == 'link' else None
+        if flow == 'link' and not session:
+            return self.google_failure('Please sign in again before connecting Google.', user, 403)
+        if flow == 'link' and user['google_linked']:
+            return self.redirect('/account')
+        state, nonce, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(32), google_oauth.new_pkce_verifier()
+        bound_hash = token_hash(session.value) if session else ''
+        expires = (datetime.now(timezone.utc) + timedelta(seconds=GOOGLE_FLOW_SECONDS)).isoformat(timespec='seconds')
+        old_cookie = self.parse_cookies().get(GOOGLE_STATE_COOKIE)
+        too_many = False
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('DELETE FROM google_auth_states WHERE expires_at<?', (now_iso(),))
+            if old_cookie and re.fullmatch(r'[A-Za-z0-9_-]{43}', old_cookie.value):
+                conn.execute('DELETE FROM google_auth_states WHERE state_hash=?', (token_hash(old_cookie.value),))
+            too_many = conn.execute('SELECT COUNT(*) n FROM google_auth_states').fetchone()['n'] >= 2000
+            if not too_many:
+                conn.execute('''INSERT INTO google_auth_states(state_hash,verifier,nonce,flow,bound_user_id,bound_session_hash,expires_at)
+                    VALUES(?,?,?,?,?,?,?)''', (token_hash(state),verifier,nonce,flow,user['id'] if user else None,bound_hash,expires))
+        if too_many:
+            return self.google_failure('Google sign-in is busy. Please try again later.', user, 503)
+        url = google_oauth.authorization_url(GOOGLE_CLIENT_ID, google_redirect_uri(), state, nonce, verifier)
+        return self.redirect(url, {'Set-Cookie':self.google_cookie(state), 'Cache-Control':'private, no-store',
+                                   'Referrer-Policy':'no-referrer'})
+
+    def handle_google_callback(self, query, user):
+        if not google_signin_ready():
+            return self.google_failure('Google sign-in is not configured yet.', user, 503)
+        state_values = query.get('state', [])
+        state = state_values[0] if len(state_values) == 1 else ''
+        state_cookie = self.parse_cookies().get(GOOGLE_STATE_COOKIE)
+        if (not re.fullmatch(r'[A-Za-z0-9_-]{43}', state) or not state_cookie or
+                not re.fullmatch(r'[A-Za-z0-9_-]{43}', state_cookie.value) or
+                not secrets.compare_digest(state, state_cookie.value)):
+            return self.google_failure('This sign-in request is invalid or expired. Please start again.', user)
+        with db() as conn:
+            # An advisory lock on PostgreSQL / write lock on SQLite makes each
+            # state single-use even when two callbacks arrive at the same time.
+            conn.execute('BEGIN IMMEDIATE')
+            saved = conn.execute('SELECT * FROM google_auth_states WHERE state_hash=?', (token_hash(state),)).fetchone()
+            conn.execute('DELETE FROM google_auth_states WHERE state_hash=?', (token_hash(state),))
+        if not saved or saved['expires_at'] <= now_iso():
+            return self.google_failure('This sign-in request is invalid or expired. Please start again.', user)
+        flow = saved['flow']
+        if flow == 'link':
+            session = self.parse_cookies().get(SESSION_COOKIE)
+            if (not user or not session or user['id'] != saved['bound_user_id'] or
+                    not secrets.compare_digest(token_hash(session.value), saved['bound_session_hash'])):
+                return self.google_failure('Your original 70Scholar session ended. Sign in again before connecting Google.', user, 403)
+        elif flow == 'login':
+            if user:
+                return self.google_failure('You are already signed in. Use Account settings to connect Google.', user, 409)
+        else:
+            return self.google_failure('This sign-in request is invalid. Please start again.', user)
+        if query.get('error'):
+            return self.google_failure('Google sign-in was cancelled or could not be completed. Please try again.', user)
+        code_values = query.get('code', [])
+        code = code_values[0] if len(code_values) == 1 else ''
+        if not code or len(code) > 4096 or any(ord(ch) <= 32 or ord(ch) == 127 for ch in code):
+            return self.google_failure('This sign-in request is invalid. Please start again.', user)
+        try:
+            identity = google_oauth.exchange_and_verify(code, saved['verifier'], saved['nonce'],
+                client_id=GOOGLE_CLIENT_ID, client_secret=GOOGLE_CLIENT_SECRET, redirect_uri=google_redirect_uri())
+        except google_oauth.GoogleSignInError:
+            return self.google_failure('Google could not verify this sign-in. Please try again.', user, 503)
+        allowed = google_test_allowlist()
+        if allowed and identity['email'] not in allowed:
+            return self.google_failure('This Google account is not enabled for the current test. Please contact the owner.', user, 403)
+        if flow == 'link':
+            return self.finish_google_link(identity, user, saved['bound_session_hash'])
+        return self.finish_google_login(identity)
+
+    def finish_google_link(self, identity, user, bound_session_hash):
+        problem = ''
+        try:
+            with db() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                current = conn.execute('''SELECT u.id,u.email,u.banned FROM users u JOIN sessions s ON s.user_id=u.id
+                    WHERE u.id=? AND s.token_hash=? AND s.expires_at>?
+                      AND (u.email_verified=1 OR u.admin_approved=1)''',
+                    (user['id'],bound_session_hash,now_iso())).fetchone()
+                already = conn.execute('SELECT subject,user_id FROM google_identities WHERE subject=? OR user_id=?',
+                                       (identity['subject'],user['id'])).fetchall()
+                if not current or current['banned']:
+                    problem = 'Your session ended. Sign in again before connecting Google.'
+                elif identity['email'] != current['email'].strip().lower():
+                    problem = 'Use a Google account with the same email as your 70Scholar account.'
+                elif any(row['subject'] != identity['subject'] or row['user_id'] != user['id'] for row in already):
+                    problem = 'That Google account is already connected, or this account has a different Google connection.'
+                elif not already:
+                    conn.execute('INSERT INTO google_identities(subject,user_id,email_snapshot,created_at,origin) VALUES(?,?,?,?,?)',
+                                 (identity['subject'],user['id'],identity['email'],now_iso(),'linked_existing'))
+        except DB_INTEGRITY_ERRORS:
+            problem = 'The account connection changed. Please try again from Account settings.'
+        if problem: return self.google_failure(problem, user, 409)
+        return self.google_redirect('/account?google=linked')
+
+    def finish_google_login(self, identity):
+        """Issue a Google-proven session without silently merging accounts."""
+        problem, status, session_cookie = '', 409, ''
+        token=secrets.token_urlsafe(36); csrf=secrets.token_urlsafe(24)
+        expires=(datetime.now(timezone.utc)+timedelta(days=14)).isoformat(timespec='seconds')
+        try:
+            with db() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                linked = conn.execute('''SELECT u.id,u.banned,u.email_verified,u.admin_approved,gi.origin
+                    FROM google_identities gi JOIN users u ON u.id=gi.user_id
+                    WHERE gi.subject=?''', (identity['subject'],)).fetchone()
+                if linked and linked['banned']:
+                    problem, status = 'This account is blocked. Contact the owner for a review.', 403
+                elif linked and linked['origin'] == 'linked_existing' and not (linked['email_verified'] or linked['admin_approved']):
+                    # Linking is an additional sign-in method, not a way to bypass
+                    # an existing account's verification/owner-grant requirement.
+                    problem, status = ('This existing account needs email verification or an owner access grant. '
+                                       'Please contact the owner.'), 403
+                elif linked:
+                    uid = linked['id']
+                elif conn.execute('SELECT id FROM users WHERE lower(email)=lower(?)', (identity['email'],)).fetchone():
+                    problem = ('An existing 70Scholar account uses this email. Sign in with your 70Scholar password, '
+                               'then connect Google in Account settings. If you cannot sign in, contact the owner.')
+                else:
+                    # An unguessable password is not shown or emailed. A Google
+                    # claim does not falsely mark the local email as verified.
+                    salt, hashed = hash_password(secrets.token_urlsafe(48))
+                    uid = conn.execute('''INSERT INTO users(name,email,password_hash,salt,role,email_verified,admin_approved,created_at)
+                        VALUES(?,?,?,?,?,?,?,?)''', (identity['name'],identity['email'],hashed,salt,'student',0,0,now_iso())).lastrowid
+                    conn.execute('INSERT INTO google_identities(subject,user_id,email_snapshot,created_at,origin) VALUES(?,?,?,?,?)',
+                                 (identity['subject'],uid,identity['email'],now_iso(),'google_signup'))
+                if not problem:
+                    hashed_token = token_hash(token)
+                    conn.execute('INSERT INTO sessions(token_hash,user_id,csrf,created_at,expires_at) VALUES(?,?,?,?,?)',
+                                 (hashed_token,uid,csrf,now_iso(),expires))
+                    conn.execute('INSERT INTO google_session_proofs(token_hash,subject) VALUES(?,?)',
+                                 (hashed_token,identity['subject']))
+                    conn.execute('UPDATE users SET last_active=? WHERE id=?', (now_iso(),uid))
+                    secure = ('; Secure' if os.environ.get('RENDER', '').lower() == 'true' or
+                              self.headers.get('X-Forwarded-Proto','').lower() == 'https' else '')
+                    session_cookie = f'{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={14*24*60*60}{secure}'
+        except DB_INTEGRITY_ERRORS:
+            problem = 'The account changed during sign-in. Please try again or contact the owner.'
+        if problem: return self.google_failure(problem, status=status)
+        return self.google_redirect('/dashboard', session_cookie=session_cookie)
+
+    def create_session_and_redirect(self, email, location, password_state):
         token=secrets.token_urlsafe(36); csrf=secrets.token_urlsafe(24); expires=datetime.now(timezone.utc)+timedelta(days=14)
         with db() as conn:
-            row=conn.execute("SELECT id FROM users WHERE email=? AND banned=0 AND (email_verified=1 OR admin_approved=1)",(email,)).fetchone()
-            if not row: return self.send_html(render_auth('login','This account cannot sign in.'),403)
+            conn.execute('BEGIN IMMEDIATE')
+            row=conn.execute("SELECT id,salt,password_hash FROM users WHERE email=? AND banned=0 AND (email_verified=1 OR admin_approved=1)",(email,)).fetchone()
+            # Reject a password reset/change racing the earlier password check.
+            if not row or (row['salt'],row['password_hash']) != password_state:
+                return self.send_html(render_auth('login','This account cannot sign in. Please try again.'),403)
             conn.execute('INSERT INTO sessions(token_hash,user_id,csrf,created_at,expires_at) VALUES(?,?,?,?,?)',(token_hash(token),row['id'],csrf,now_iso(),expires.isoformat(timespec='seconds')))
             conn.execute('UPDATE users SET last_active=? WHERE id=?',(now_iso(),row['id']))
-        secure = '; Secure' if self.headers.get('X-Forwarded-Proto','').lower() == 'https' else ''
+        secure = ('; Secure' if os.environ.get('RENDER', '').lower() == 'true' or
+                  self.headers.get('X-Forwarded-Proto','').lower() == 'https' else '')
         self.redirect(location, {'Set-Cookie':f'{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={14*24*60*60}{secure}'})
 
     def handle_signup(self, form):
@@ -2878,7 +3247,7 @@ class ScholarHandler(BaseHTTPRequestHandler):
         nxt=(form.get('next') or '').strip()
         if not (nxt.startswith('/') and not nxt.startswith('//') and '\\' not in nxt and not any(ord(c)<32 for c in nxt)):
             nxt='/dashboard'
-        return self.create_session_and_redirect(email,nxt)
+        return self.create_session_and_redirect(email,nxt,(user['salt'],user['password_hash']))
     def handle_account_name(self, user, form):
         name=form.get("name","").strip()[:120]
         if len(name) < 2:
@@ -2892,6 +3261,7 @@ class ScholarHandler(BaseHTTPRequestHandler):
         if len(new) < 8:
             return self.send_html(render_account(user, "New password must be at least 8 characters."), 400)
         with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
             row=conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
             if not row or not verify_password(current, row["salt"], row["password_hash"]):
                 return self.send_html(render_account(user, "Current password is incorrect."), 400)
@@ -2982,6 +3352,7 @@ class ScholarHandler(BaseHTTPRequestHandler):
         if not pid.isdigit() or len(message)<10:
             return self.send_html(render_notice('Message too short','Write at least 10 characters without sharing personal details.',user),400)
         with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
             project=conn.execute("SELECT id FROM projects WHERE id=? AND status='public'",(int(pid),)).fetchone()
             if not project: return self.redirect('/marketplace')
             reason=self._moderate_message(conn,user,int(pid),message)
@@ -3001,6 +3372,7 @@ class ScholarHandler(BaseHTTPRequestHandler):
             return self.send_html(render_notice('Invalid support request','Choose a valid project and amount.',user),400)
         raw_message=(form.get('message') or '').strip()[:600]
         with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
             project=conn.execute("SELECT id FROM projects WHERE id=? AND status='public'",(int(pid),)).fetchone()
             if not project: return self.redirect('/marketplace')
             reason=self._moderate_message(conn,user,int(pid),raw_message) if raw_message else ''
@@ -3222,37 +3594,40 @@ class ScholarHandler(BaseHTTPRequestHandler):
         uid=form.get('user_id',''); action=form.get('action','')
         if not uid.isdigit() or action not in ('grant','revoke','ban','unban','reset','delete'):
             return self.send_html(render_admin(user,'Invalid user action.'),400)
-        with db() as conn: target=conn.execute('SELECT * FROM users WHERE id=?',(int(uid),)).fetchone()
-        if not target: return self.send_html(render_admin(user,'User not found.'),404)
-        if target['email'].lower()==OWNER_ADMIN_EMAIL and action in ('revoke','ban','delete'):
-            return self.send_html(render_admin(user,'The owner account cannot be blocked, revoked or deleted.'),400)
-        message=''
+        message=''; status=200
         try:
             with db() as conn:
-                if action=='grant':
+                # Serialize access changes with OAuth and password session issuance.
+                conn.execute('BEGIN IMMEDIATE')
+                target=conn.execute('SELECT id,email,email_verified FROM users WHERE id=?',(int(uid),)).fetchone()
+                if not target:
+                    message, status = 'User not found.', 404
+                elif target['email'].lower()==OWNER_ADMIN_EMAIL and action in ('revoke','ban','delete'):
+                    message, status = 'The owner account cannot be blocked, revoked or deleted.', 400
+                elif action=='grant':
                     conn.execute('UPDATE users SET admin_approved=1 WHERE id=?',(int(uid),))
                     message='Access granted; email verification status was not changed.'
                 elif action=='revoke':
                     conn.execute('UPDATE users SET admin_approved=0 WHERE id=?',(int(uid),))
                     if not target['email_verified']: conn.execute('DELETE FROM sessions WHERE user_id=?',(int(uid),))
-                    message='Manual access grant removed. A verified email still permits access.'
+                    message=('Manual grant removed. Verified email or a Google-created account may still allow sign-in. '
+                             'Use Block to stop all sign-ins.')
                 elif action=='ban':
                     conn.execute("UPDATE users SET banned=1,ban_reason='Blocked by owner' WHERE id=?",(int(uid),))
                     conn.execute('DELETE FROM sessions WHERE user_id=?',(int(uid),)); message='User blocked and sessions ended.'
                 elif action=='unban':
-                    conn.execute("UPDATE users SET banned=0,ban_reason='' WHERE id=?",(int(uid),)); message='User unblocked. Email verification or a manual grant is still required.'
+                    conn.execute("UPDATE users SET banned=0,ban_reason='' WHERE id=?",(int(uid),)); message='User unblocked. Their normal sign-in and access requirements still apply.'
                 elif action=='reset':
                     temp='Temp'+secrets.token_urlsafe(10).replace('-','A').replace('_','B')[:12]+'!'
                     salt,hashed=hash_password(temp)
                     conn.execute('UPDATE users SET salt=?,password_hash=? WHERE id=?',(salt,hashed,int(uid)))
                     conn.execute('DELETE FROM sessions WHERE user_id=?',(int(uid),)); message=f"Temporary password for {target['email']}: {temp}"
                 elif action=='delete':
-                    conn.execute('BEGIN IMMEDIATE')
                     retire_cloud_media(conn, 'owner_id=?', (int(uid),))
                     conn.execute('DELETE FROM users WHERE id=?',(int(uid),)); message='User deleted.'
         except DB_INTEGRITY_ERRORS:
             return self.send_html(render_admin(user,'This user cannot be deleted while protected financial records remain.'),400)
-        return self.send_html(render_admin(user,message))
+        return self.send_html(render_admin(user,message),status)
 
     def handle_opportunity_submission(self, user, form):
         title=(form.get("title") or "").strip()[:200]
@@ -3296,12 +3671,18 @@ class ScholarHandler(BaseHTTPRequestHandler):
     def handle_course_enrol(self, user, form):
         key=(form.get("course_key") or "").strip()[:160]
         kind=(form.get("kind") or "course").strip()[:20]
-        if kind not in ("course","exam"): kind="course"
+        if kind == 'exam':
+            # Old cached exam buttons never create an enrolment. For a uniquely
+            # named exam use the fixed official URL; mixed/old categories return
+            # to the directory so the student can choose the correct provider.
+            exam = next((item for item in EXAM_PREP if item['title'].casefold() == key.casefold()), None)
+            return self.redirect(exam['url'] if exam else '/exams')
+        if kind != 'course': kind='course'
         with db() as conn:
             conn.execute("INSERT OR IGNORE INTO course_enrolments(user_id,course_key,kind,created_at) VALUES(?,?,?,?)",
                          (user["id"], key, kind, now_iso()))
-        msg="You're enrolled. Watch your dashboard for study materials."
-        return self.send_html(render_courses(user, msg) if kind=="course" else render_exams(user, msg))
+        msg="Your interest was recorded. Course pages currently contain topic outlines."
+        return self.send_html(render_courses(user, msg))
 
     def handle_submission_action(self, user, form):
         sid=form.get("submission_id",""); action=form.get("action","")

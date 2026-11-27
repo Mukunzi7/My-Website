@@ -42,6 +42,8 @@ services:
       # Optional Brevo setup is added manually in Render Environment after
       # creating the sender and API key: EMAIL_PROVIDER=brevo, BREVO_FROM,
       # BREVO_API_KEY. Do not remove existing Bird settings. See BREVO_EMAIL_SETUP.md.
+      # Optional Google sign-in is staged manually in Render Environment; keep it
+      # disabled until the owner follows GOOGLE_SIGN_IN_SETUP.md and tests it.
 
 # PERSISTENT STORAGE: DATABASE_URL points to an external PostgreSQL database;
 # SUPABASE_* configure a server-only private file bucket. Startup fails if the

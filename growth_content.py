@@ -141,8 +141,9 @@ def render_trust(stories_html):
       <h1>Privacy, review and trust.</h1><p>Know how your information, submissions and project support are handled.</p></section>
       <article class="panel-section guide-article trust-page">
       <section class="guide-chapter"><h2>Your account information</h2>
-      <p>Signing up requires your name, email and a password. Your phone and additional profile details are optional. Account contact details are shown to the owner in the admin area, not to other members.</p>
-      <p>Hosting, storage and email providers process the information needed to provide their services. Please do not post passwords, verification codes or personal contact details in project messages.</p></section>
+      <p>Signing up with email requires your name, email and a password. Your phone and additional profile details are optional. The owner can view the private user directory; each member can view their own account details. Other members cannot see those contact details.</p>
+      <p>If Google sign-in is enabled and you choose it, Google authenticates you and supplies a stable account identifier, your email and, when available, your name. 70Scholar uses and stores these to create or explicitly connect your account and sign you in. Google’s email claim is separate from verification by 70Scholar. Your Google password is not shared with 70Scholar; Google access and refresh tokens are not stored. Google processes your sign-in under its own policies.</p>
+      <p>Hosting, storage and email providers process the information needed to provide their services. Contact the owner through the helpline about access or deletion; some records may need to be retained. Please do not post passwords, verification codes or personal contact details in project messages.</p></section>
       <section class="guide-chapter"><h2>Owner review before publication</h2>
       <p>Community opportunity submissions go to the owner for review before they are listed. New projects and later project changes also need owner approval before appearing in the marketplace.</p>
       <p>Drafts are private to their creator and the owner. Automated safety checks are not perfect; the owner reviews submissions and files, and members can contact the helpline about concerns.</p></section>

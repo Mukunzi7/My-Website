@@ -89,6 +89,10 @@ after the move. Verify the migrated downloads as the owner before removing the o
   behavior remains. Render Free blocks SMTP ports 25, 465 and 587. In the owner dashboard,
   **People → Account email** reports non-secret setup categories and offers an owner-address
   test. Provider acceptance does not establish delivery.
+- Optional Google sign-in is disabled until explicitly enabled. Create a Google web OAuth
+  client and configure its credentials privately, with an initial test-email allowlist; see
+  `GOOGLE_SIGN_IN_SETUP.md`. Google sign-in does not configure email delivery. No real Google
+  login has been verified merely by installing the code.
 - For Supabase: use the IPv4-compatible **session pooler** PostgreSQL URL in `DATABASE_URL`,
   privately in Render's environment settings (never in Git, chat or screenshots). Replace
   its password placeholder, URL-encoding special characters as necessary. Do not use the

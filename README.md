@@ -53,10 +53,13 @@ To test: `python3 -m unittest discover -s tests -v`.
 
 ## Accounts and privacy
 
-- Registration requires a name, email, private phone number and password. Account type,
-  career and education level are optional. Contact details appear only in the account's own
-  views and in the owner-only admin area, not in project listings or conversations.
-- Email verification requires a real, unexpired token sent by Bird or SMTP. Sending failure
+- Email/password registration requires a name, email and password. Private phone number,
+  account type, career and education level are optional. Contact details appear only in the
+  account's own views and the owner-only Users/Admin area, not project listings or conversations.
+- Optional Google sign-in requires private setup and explicit enablement. New Google-created
+  accounts can sign in using Google; existing accounts must explicitly connect their own matching
+  Google account and retain their normal access requirements. See `GOOGLE_SIGN_IN_SETUP.md`.
+- Email verification requires a real, unexpired token sent by the configured email provider. Sending failure
   or an absent provider **never** verifies an account. Alternatively the owner can use
   **Admin → People → Grant access**; that does not claim the email is verified.
 - The 7-day active-user count is based on authenticated activity; admins can review counts,

@@ -11,6 +11,7 @@ from http.server import ThreadingHTTPServer
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 for key in ('DATABASE_URL','EMAIL_PROVIDER','BREVO_API_KEY','BREVO_FROM','BIRD_API_KEY','SMTP_HOST',
+            'GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET','GOOGLE_SIGNIN_ENABLED','GOOGLE_SIGNIN_TEST_EMAILS',
             'SUPABASE_URL','SUPABASE_SECRET_KEY','SUPABASE_STORAGE_BUCKET','RENDER','APP_BASE_URL','RENDER_EXTERNAL_URL'):
     os.environ.pop(key,None)
 os.environ['ADMIN_PASSWORD']='TestOwnerPassword123!'

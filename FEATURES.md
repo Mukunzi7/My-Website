@@ -1,4 +1,4 @@
-# 70Scholar v28 feature guide
+# 70Scholar v29 feature guide
 
 ## Discovery and homepage
 
@@ -12,8 +12,11 @@
   seven-photo static gallery. Listing and programme details are accessible only after an
   authorized sign-in; the public teaser does not expose them. Slideshow pictures load as
   needed, and rotation pauses offscreen and for reduced-motion preferences.
-- Featured programmes, searchable opportunities, pre-university courses, exam tracks,
-  bookmarks, helpline and profile/avatar remain. Deadlines must be checked on official sites.
+- Featured programmes, searchable opportunities, pre-university course outlines, bookmarks,
+  helpline and profile/avatar remain. The exam page links directly to named official providers;
+  it does not register students or create an exam-prep item in their dashboard. Generic
+  aptitude tests direct students to the relevant organiser. Check dates, fees and eligibility
+  on the official sites.
 - Community members can submit an opportunity manually or by link; the owner reviews it.
   Link previews reject non-public addresses and pin each outbound connection to a checked IP,
   including redirects. A host firewall is still recommended.
@@ -62,11 +65,20 @@ reject unsafe material.
 
 ## Accounts and moderation
 
-Registration requires a private name, email and password; phone, account-type, career and
-education fields are optional. The owner sees private records in `/admin`; other users see
-pseudonymous project and message views. Email verification is real token-based; unconfigured
-or broken delivery never silently verifies a user. The owner may grant access separately.
-Existing accounts lacking evidence of genuine verification must verify or be granted access.
+Email/password registration requires a private name, email and password; phone, account-type,
+career and education fields are optional. The separate `/admin/users` directory and individual
+profiles are available only to the owner, with links to existing admin controls. Other users
+see pseudonymous project and message views. Email verification is real token-based; an
+unconfigured or broken provider never silently verifies a user. The owner may grant access
+separately.
+
+Optional Google sign-in is hidden until the owner sets up a Google web client privately and
+explicitly enables it; see `GOOGLE_SIGN_IN_SETUP.md`. A temporary test-email allowlist is
+available. No real Google flow has yet been confirmed. Existing accounts are not merged by
+email; the signed-in account holder must connect a matching Google account. Their existing
+verification or owner-grant requirement remains in force. A new Google-created account can
+sign in with Google without an owner grant, but this does not mark its email independently
+verified by 70Scholar. Blocking ends sessions and prevents both sign-in methods.
 
 The admin dashboard reports total users, users active in the last seven days, unverified
 emails, pending access, blocked accounts, project reviews and message flags. The owner can
@@ -89,7 +101,8 @@ The v19 slideshow migration seeds bundled photos once and retains owner removals
 normal restarts while the configured database persists. Uploaded photos are resized and
 stripped of metadata; a configured private object bucket stores new uploads. The current
 Render deployment uses PostgreSQL and a private bucket; keep independent backups. The v28
-planning and review tables are additive and do not replace accounts or bookmarks.
+planning/review tables and v29 Google identity/state/session-proof tables are additive and do
+not replace accounts or bookmarks.
 
 On first v18 startup, v17 public projects return to review, legacy messages are withheld,
 legacy `paid_demo` entries become unverified, and unproven email verification is cleared.

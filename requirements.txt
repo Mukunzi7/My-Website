@@ -4,3 +4,5 @@ Pillow>=11.3.0,<13.0.0
 psycopg[binary]>=3.2,<4
 # Ensures Africa/Kigali date rollover works even on systems without timezone data.
 tzdata>=2024.1,<2028
+# Google verifies signed OpenID Connect ID tokens; HTTP transport uses requests.
+google-auth[requests]>=2.36,<3

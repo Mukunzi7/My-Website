@@ -18,6 +18,8 @@ if (!root || !['127.0.0.1','localhost','[::1]'].includes(new URL(root).hostname)
       page.on('request', req => { if (/\/static\/images\/slides\/|\/slide-image\?/.test(req.url())) slideRequests++; });
       const noOverflow = async label => {
         const size = await page.evaluate(() => ({viewport:innerWidth, content:document.documentElement.scrollWidth,
+          scrollX, header:(()=>{const e=document.querySelector('.site-header'),r=e.getBoundingClientRect();return {left:r.left,right:r.right,client:e.clientWidth,scroll:e.scrollWidth}})(),
+          nav:(()=>{const e=document.querySelector('.top-nav'),r=e.getBoundingClientRect();return {left:r.left,right:r.right,client:e.clientWidth,scroll:e.scrollWidth,scrollLeft:e.scrollLeft}})(),
           offenders:Array.from(document.querySelectorAll('body *')).filter(el => {
             const r=el.getBoundingClientRect(); return r.width && r.right > innerWidth + 1 && !el.closest('.top-nav');
           }).slice(0,12).map(el => ({tag:el.tagName, cls:el.className, right:Math.round(el.getBoundingClientRect().right), text:(el.innerText || '').slice(0,80)}))}));
@@ -64,7 +66,10 @@ if (!root || !['127.0.0.1','localhost','[::1]'].includes(new URL(root).hostname)
       await filter.locator('[name=level]').fill('Secondary');
       await filter.locator('[name=deadline]').selectOption('next30');
       await filter.getByRole('button',{name:'Filter'}).click();
+      await page.waitForURL(url => url.pathname==='/opportunities' && url.searchParams.get('q')==='V28 Browser');
+      await page.waitForLoadState('load');
       const scholarship = page.locator('.listing-card').filter({hasText:'V28 Browser Scholarship'});
+      await scholarship.waitFor({state:'visible'});
       assert.equal(await scholarship.count(),1);
       assert.equal(await page.locator('.listing-card').filter({hasText:'V28 Browser Physics Competition'}).count(),0);
       await noOverflow('filtered listings');
