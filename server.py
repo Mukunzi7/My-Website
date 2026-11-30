@@ -31,10 +31,12 @@ PG_SCHEMA = 'scholar_data'
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("DB_PATH", str(ROOT / "edubridge.sqlite3")))
 STATIC_DIR = ROOT / "static"
-# This single public ownership-verification file is served at the website root.
-# Do not expose arbitrary repository files through this endpoint.
+# Only these public ownership-verification files are served at the website root.
+# Do not expose arbitrary repository files through these endpoints.
 GOOGLE_VERIFICATION_FILE = 'googleea85c8724f1d2440.html'
 GOOGLE_VERIFICATION_PATH = '/' + GOOGLE_VERIFICATION_FILE
+BING_VERIFICATION_FILE = 'BingSiteAuth.xml'
+BING_VERIFICATION_PATH = '/' + BING_VERIFICATION_FILE
 UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", str(ROOT / "uploads")))
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
@@ -83,7 +85,7 @@ AUTO_SYNC_INTERVAL_SECONDS = 1800
 PUBLIC_GET_PATHS = {"/", "/login", "/signup", "/verify-email", "/forgot-password",
                     "/reset-password", "/robots.txt", "/sitemap.xml", "/version", "/slide-image", "/favicon.ico",
                     '/auth/google/start', '/auth/google/callback',
-                    GOOGLE_VERIFICATION_PATH, *growth_content.PUBLIC_CONTENT_PATHS}
+                    GOOGLE_VERIFICATION_PATH, BING_VERIFICATION_PATH, *growth_content.PUBLIC_CONTENT_PATHS}
 PUBLIC_POST_PATHS = {"/login", "/signup", "/verify-email", "/forgot-password", "/reset-password"}
 ACCOUNT_TYPES = ["Student", "Parent / Guardian", "Teacher / Mentor", "Employer / Organisation", "Other"]
 FEATURED_PROGRAMS = [
@@ -2507,6 +2509,7 @@ class ScholarHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         parsed=urlparse(self.path); path=parsed.path
         if path == GOOGLE_VERIFICATION_PATH: return self.serve_google_verification(head=True)
+        if path == BING_VERIFICATION_PATH: return self.serve_bing_verification(head=True)
         if path == '/robots.txt': return self.serve_robots(head=True)
         if path == '/sitemap.xml': return self.serve_sitemap(head=True)
         if path == '/favicon.ico': return self.serve_static('/static/favicon.ico', head=True)
@@ -2522,9 +2525,10 @@ class ScholarHandler(BaseHTTPRequestHandler):
         self.end_headers()
     def do_GET(self):
         parsed=urlparse(self.path); path=parsed.path; query=parse_qs(parsed.query)
-        # Verification is a public static file and should not depend on a session
+        # Verification files are public and should not depend on a session
         # cookie or database availability.
         if path == GOOGLE_VERIFICATION_PATH: return self.serve_google_verification()
+        if path == BING_VERIFICATION_PATH: return self.serve_bing_verification()
         user=self.current_user()
         if path == "/robots.txt": return self.serve_robots()
         if path == "/sitemap.xml": return self.serve_sitemap()
@@ -2612,6 +2616,19 @@ class ScholarHandler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.send_header('Content-Length', str(len(data)))
         self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        if not head: self.wfile.write(data)
+
+    def serve_bing_verification(self, head=False):
+        try:
+            data = (ROOT / BING_VERIFICATION_FILE).read_bytes()
+        except OSError:
+            self.send_response(404); self.end_headers(); return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/xml; charset=utf-8')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Cache-Control', 'no-cache')
         self.end_headers()
         if not head: self.wfile.write(data)
 
