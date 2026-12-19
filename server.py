@@ -42,6 +42,9 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 APP_NAME = "70Scholar"
 APP_VERSION = "v29-users-google-exams"
+# This build marker identifies the homepage improvement without invalidating
+# unchanged, versioned static assets in visitors' browsers.
+APP_BUILD = "homepage-load-v1"
 # A small, static collection avoids third-party requests on every page view.
 # Text is the public-domain World English Bible Protestant edition, as published
 # by eBible.org; each passage retains a link to the original chapter and verse.
@@ -1344,11 +1347,13 @@ def render_daily_verse(at: datetime | None = None) -> str:
     </section>'''
 
 
-def render_public_stories() -> str:
+def render_public_stories(conn=None) -> str:
     """Display only owner-attested stories, without account names or contact details."""
-    with db() as conn:
-        rows = conn.execute("SELECT story,created_at FROM success_stories WHERE consent_attested=1 AND verified_attested=1 ORDER BY created_at DESC,id DESC LIMIT 20").fetchall()
-        names = _registered_names(conn) if rows else []
+    if conn is None:
+        with db() as local_conn:
+            return render_public_stories(local_conn)
+    rows = conn.execute("SELECT story,created_at FROM success_stories WHERE consent_attested=1 AND verified_attested=1 ORDER BY created_at DESC,id DESC LIMIT 20").fetchall()
+    names = _registered_names(conn) if rows else []
     if not rows:
         return '<p class="empty">No student stories have been shared yet.</p>'
     cards = ''.join(f'<blockquote class="success-story"><p>{e(redact_public_text(row["story"], names)).replace(chr(10), "<br>")}</p><footer>70Scholar community member</footer></blockquote>' for row in rows)
@@ -1356,14 +1361,17 @@ def render_public_stories() -> str:
 
 
 def render_home(user):
+    # Reuse one connection for all homepage data. Three separate connections to
+    # the remote database made visitors wait before the browser received HTML.
     with db() as conn:
-        stats = {
-            "opportunities": conn.execute("SELECT COUNT(*) c FROM opportunities").fetchone()["c"],
-            "projects": conn.execute("SELECT COUNT(*) c FROM projects WHERE status='public'").fetchone()["c"],
-            "pledged": conn.execute("SELECT COALESCE(SUM(amount),0) c FROM pledges WHERE status='paid_confirmed'").fetchone()["c"],
-        }
+        stats = conn.execute("""SELECT
+            (SELECT COUNT(*) FROM opportunities) AS opportunities,
+            (SELECT COUNT(*) FROM projects WHERE status='public') AS projects,
+            (SELECT COALESCE(SUM(amount),0) FROM pledges WHERE status='paid_confirmed') AS pledged""").fetchone()
+        stories = render_public_stories(conn)
+        slideshow = render_slideshow(conn)
     story_section = f'''<section class="story-section"><div class="story-inner"><p class="eyebrow eyebrow-dark">The story 70Scholar is building</p><h2>A path for the student who almost gave up searching.</h2><p>70Scholar was created for students who keep asking, "Where are the scholarships, internships, competitions, sponsors, and people who will believe in my project?" The goal is to make answers easier to find, applications easier to prepare, and student projects easier to support.</p><p>We share student experiences only when the owner has checked them and has permission to publish them. We do not guarantee an award or funding.</p><div class="impact-stats"><div><strong>{stats['opportunities']}</strong><span>opportunities and competitions listed</span></div><div><strong>{stats['projects']}</strong><span>student projects published</span></div><div><strong>{money(stats['pledged'])}</strong><span>owner-confirmed support</span></div></div></div></section>'''
-    success_section = f'''<section class="success-section"><div class="resources-inner"><p class="eyebrow eyebrow-dark">Shared with permission</p><h2>Student stories.</h2><p>We share experiences only when the owner has checked them and has permission.</p>{render_public_stories()}<a class="resource-all" href="/trust#student-stories">Privacy, review and trust <span aria-hidden="true">→</span></a></div></section>'''
+    success_section = f'''<section class="success-section"><div class="resources-inner"><p class="eyebrow eyebrow-dark">Shared with permission</p><h2>Student stories.</h2><p>We share experiences only when the owner has checked them and has permission.</p>{stories}<a class="resource-all" href="/trust#student-stories">Privacy, review and trust <span aria-hidden="true">→</span></a></div></section>'''
     hero_section = f'''<section class="hero" id="hero"><img class="hero-background" src="/static/images/hero-school-group.jpg?v={APP_VERSION}" alt="Students and educators together at a school award event" width="1600" height="1066" fetchpriority="high"><div class="hero-content"><img class="hero-logo" src="/static/images/seven-scholars-mark.jpg?v={APP_VERSION}" alt="Seven Scholars logo" width="720" height="720"><p class="eyebrow">Discover. Prepare. Build.</p><h1>There's a version of your future<br>still waiting to be found.</h1><p class="subhead">Explore scholarships, internships, grants and competitions — and use your private workspace to develop projects and seek support.</p><div class="hero-actions"><a href="/opportunities" class="cta-primary">Explore opportunities <span class="arrow">→</span></a><a href="/marketplace" class="cta-secondary">Explore student projects</a></div><p class="hero-micro">Always confirm current dates and eligibility with the official organiser.</p></div><div class="scroll-hint" aria-hidden="true"><span></span></div></section>'''
     gap_section = '''<section class="gap-section"><p class="eyebrow eyebrow-dark">Why most students miss out</p><p class="gap-statement">A promising opportunity is easier to pursue when you find it early, understand the requirements and have time to prepare.</p></section>'''
     journey_section = '''<section class="journey-section" id="journey"><div class="journey-header"><p class="eyebrow">The path across</p><h2>Discover. Build. Launch. Fund.</h2></div><div class="journey-path"><div class="journey-step"><span class="step-number">01</span><h3>Discover</h3><p>Browse listings, save those that interest you, and check the organiser's current requirements.</p></div><div class="journey-step"><span class="step-number">02</span><h3>Build</h3><p>Keep drafts, pitch text, links, files, and project details in your private account so unfinished work stays safe.</p></div><div class="journey-step"><span class="step-number">03</span><h3>Launch</h3><p>Submit a project and its files for owner review; once approved, supporters can explore it in the marketplace.</p></div></div></section>'''
@@ -1376,7 +1384,7 @@ def render_home(user):
       <a class="cta-primary" href="/programs">Explore featured programs <span class="arrow">→</span></a>
       </div></section>"""
     body = (hero_section + render_daily_verse() + render_typewriter() + journey_section + opportunities_section
-            + programs_section + gap_section + render_slideshow()
+            + programs_section + gap_section + slideshow
             + workspace_section + story_section + growth_content.render_home_resources() + success_section
             + render_extra_features(stats["opportunities"]) + final_cta_section)
     return page_shell('Scholarships, Competitions & Student Projects', body, user,
@@ -1453,9 +1461,11 @@ def normalize_slide_photo(raw: bytes) -> bytes:
         raise ValueError('Choose a valid, non-animated JPEG, PNG or WebP photo.') from exc
 
 
-def render_slideshow() -> str:
-    with db() as conn:
-        photos = conn.execute('SELECT id,bundled_path,caption,position FROM slideshow_photos ORDER BY position,id').fetchall()
+def render_slideshow(conn=None) -> str:
+    if conn is None:
+        with db() as local_conn:
+            return render_slideshow(local_conn)
+    photos = conn.execute('SELECT id,bundled_path,caption,position FROM slideshow_photos ORDER BY position,id').fetchall()
     # When the owner removes every image, hide the empty section and its controls.
     if not photos:
         return ''
@@ -2532,7 +2542,7 @@ class ScholarHandler(BaseHTTPRequestHandler):
         user=self.current_user()
         if path == "/robots.txt": return self.serve_robots()
         if path == "/sitemap.xml": return self.serve_sitemap()
-        if path == "/version": return self.send_plain(f"70Scholar {APP_VERSION} - privacy, owner review and funding", "text/plain")
+        if path == "/version": return self.send_plain(f"70Scholar {APP_VERSION} - privacy, owner review and funding - {APP_BUILD}", "text/plain")
         if path.startswith("/static/"): return self.serve_static(path)
         if path == "/favicon.ico": return self.serve_static('/static/favicon.ico')
         if path == "/slide-image": return self.serve_slide_image(query)
