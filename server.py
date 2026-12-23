@@ -42,9 +42,9 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 APP_NAME = "70Scholar"
 APP_VERSION = "v29-users-google-exams"
-# This build marker identifies the homepage improvement without invalidating
+# This identifies the separate Railway safety-test build without changing
 # unchanged, versioned static assets in visitors' browsers.
-APP_BUILD = "homepage-load-v1"
+APP_BUILD = "railway-safety-test-v1"
 # A small, static collection avoids third-party requests on every page view.
 # Text is the public-domain World English Bible Protestant edition, as published
 # by eBible.org; each passage retains a link to the original chapter and verse.
@@ -257,6 +257,24 @@ def is_public_https_url(value: str) -> bool:
         return False
 
 
+def is_railway_deployment() -> bool:
+    """Recognize Railway's own runtime markers, not a browser-supplied Host."""
+    return any((os.environ.get(key) or '').strip() for key in (
+        'RAILWAY_ENVIRONMENT_ID', 'RAILWAY_PROJECT_ID',
+        'RAILWAY_SERVICE_ID', 'RAILWAY_DEPLOYMENT_ID'))
+
+
+def validate_railway_deployment() -> None:
+    """Refuse ephemeral data or invalid account links before any DB access."""
+    if not is_railway_deployment():
+        return
+    if not DATABASE_URL:
+        raise RuntimeError('A persistent DATABASE_URL is required on Railway; never use the temporary local database for a hosted site.')
+    explicit = (os.environ.get('APP_BASE_URL') or '').strip().rstrip('/')
+    if not explicit or explicit != APP_BASE_URL or not is_public_https_url(explicit):
+        raise RuntimeError('Set APP_BASE_URL to the public HTTPS Railway site root before deployment.')
+
+
 def google_test_allowlist():
     """None = invalid configuration; empty = public; otherwise exact test emails."""
     if not GOOGLE_SIGNIN_TEST_EMAILS:
@@ -306,12 +324,13 @@ def email_setup_diagnostics() -> dict:
             'configuration_ready': email_configuration_ready(),
             'public_https_link': is_public_https_url(APP_BASE_URL),
             'render_smtp_restricted_port': restricted_smtp_port,
+            'railway_smtp_restricted': provider == 'smtp' and is_railway_deployment(),
             'checked_at': now_iso()}
 
 
 def require_valid_email_link_base() -> None:
-    # Local development may use HTTP; real Render authentication links must not.
-    if os.environ.get('RENDER', '').lower() == 'true' and not is_public_https_url(APP_BASE_URL):
+    # Local development may use HTTP; hosted account links must not.
+    if (os.environ.get('RENDER', '').lower() == 'true' or is_railway_deployment()) and not is_public_https_url(APP_BASE_URL):
         raise RuntimeError('A public HTTPS APP_BASE_URL is required for account emails.')
 
 
@@ -327,7 +346,7 @@ def search_site_base_url() -> str:
                 parsed.password is not None or parsed.path not in ('', '/') or parsed.netloc.endswith(':') or
                 (port is not None and port < 1)):
             return ''
-        if os.environ.get('RENDER', '').lower() == 'true' and not is_public_https_url(value):
+        if (os.environ.get('RENDER', '').lower() == 'true' or is_railway_deployment()) and not is_public_https_url(value):
             return ''
         return value
     except (TypeError, ValueError, UnicodeError):
@@ -368,12 +387,12 @@ def db():
 
 
 def configure_cloud_storage():
-    """Fail closed when a Render PostgreSQL deployment lacks private object storage."""
+    """Fail closed when a hosted PostgreSQL deployment lacks private storage."""
     url = os.environ.get('SUPABASE_URL', '').strip()
     secret = os.environ.get('SUPABASE_SECRET_KEY', '').strip()
     bucket = os.environ.get('SUPABASE_STORAGE_BUCKET', '').strip()
     if not any((url, secret, bucket)):
-        if os.environ.get('RENDER', '').lower() == 'true' and DATABASE_URL:
+        if is_railway_deployment() or (os.environ.get('RENDER', '').lower() == 'true' and DATABASE_URL):
             raise RuntimeError('A private Supabase Storage bucket must be configured before deployment.')
         return None
     if not all((url, secret, bucket)):
@@ -655,6 +674,9 @@ def send_password_reset_email(user_id: int, email: str, name: str) -> None:
     send_email(email, 'Reset your 70Scholar password', text, html_msg)
 
 def init_db() -> None:
+    # Defense in depth: direct calls must not create a throwaway Railway database.
+    if is_railway_deployment() and not DATABASE_URL:
+        raise RuntimeError('A persistent DATABASE_URL is required on Railway; never use the temporary local database for a hosted site.')
     if os.environ.get('RENDER', '').lower() == 'true' and not DATABASE_URL:
         # Never silently start an empty ephemeral database on Render. SQLite is
         # allowed only when both the DB and legacy uploads are on a mounted disk.
@@ -2124,7 +2146,7 @@ def render_email_setup_panel(csrf: str) -> str:
     if diag['provider'] == 'brevo':
         provider = 'Brevo email API selected; delivery has not been verified.'
         sender = ('A sender address is configured. Verify it in Brevo; a Gmail sender may be rewritten.'
-                  if diag['sender_mode'] == 'custom' else 'The Brevo sender is missing. Set BREVO_FROM in Render.')
+                  if diag['sender_mode'] == 'custom' else 'The Brevo sender is missing. Set BREVO_FROM in your hosting settings.')
     elif diag['provider'] == 'bird':
         provider = 'Bird email API selected; delivery has not been verified.'
         if diag['sender_mode'] == 'sandbox':
@@ -2139,7 +2161,7 @@ def render_email_setup_panel(csrf: str) -> str:
                   else 'The sender address is missing or local-only; configure a valid sender.')
     elif diag['provider'] == 'invalid':
         provider = 'The selected email provider is invalid; no email will be sent.'
-        sender = 'Choose brevo, bird or smtp in the private Render environment.'
+        sender = 'Choose brevo, bird or smtp in the private hosting environment.'
     else:
         provider = 'No email provider configured.'
         sender = 'Set up a transactional email provider to send account emails.'
@@ -2147,9 +2169,11 @@ def render_email_setup_panel(csrf: str) -> str:
     if diag['provider'] in ('brevo', 'bird', 'smtp') and not diag['configuration_ready']:
         warnings.append('The selected provider is incomplete. No other provider will be used as a fallback.')
     if not diag['public_https_link']:
-        warnings.append('Account pages do not have a public HTTPS address. Set APP_BASE_URL to the live site URL in Render.')
+        warnings.append('Account pages do not have a public HTTPS address. Set APP_BASE_URL to the site URL in your hosting settings.')
     if diag['render_smtp_restricted_port']:
         warnings.append('Render Free blocks SMTP ports 25, 465 and 587. Use an HTTPS email API or a supported alternative.')
+    if diag['railway_smtp_restricted']:
+        warnings.append('Railway Trial, Free and Hobby block direct SMTP. Use an HTTPS email API or verify your plan.')
     if diag['bird_region'] in ('invalid', 'mismatch'):
         warnings.append('The Bird region appears invalid or does not match the API key region.')
     if diag['provider'] == 'brevo':
@@ -3926,8 +3950,11 @@ class ScholarHandler(BaseHTTPRequestHandler):
 
 def main():
     global CLOUD_STORAGE
+    # On Railway, validate durable DB and public HTTPS configuration before
+    # verifying the bucket or touching data. Preserve Render's existing checks.
+    validate_railway_deployment()
     # Do not touch the database or open a port if the private bucket is missing,
-    # public, or unreachable. There is no fallback to ephemeral files on Render.
+    # public, or unreachable. Hosted sites must not fall back to temporary files.
     CLOUD_STORAGE = configure_cloud_storage()
     init_db()
     threading.Thread(target=auto_sync_worker, daemon=True).start()
