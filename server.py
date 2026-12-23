@@ -42,9 +42,9 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 APP_NAME = "70Scholar"
 APP_VERSION = "v29-users-google-exams"
-# This identifies the separate Railway safety-test build without changing
-# unchanged, versioned static assets in visitors' browsers.
-APP_BUILD = "railway-safety-test-v1"
+# Identify the Railway live handover build without invalidating unchanged,
+# versioned static assets in visitors' browsers.
+APP_BUILD = "railway-live-handover-v1"
 # A small, static collection avoids third-party requests on every page view.
 # Text is the public-domain World English Bible Protestant edition, as published
 # by eBible.org; each passage retains a link to the original chapter and verse.
@@ -264,8 +264,24 @@ def is_railway_deployment() -> bool:
         'RAILWAY_SERVICE_ID', 'RAILWAY_DEPLOYMENT_ID'))
 
 
+def require_secure_cookie(headers) -> bool:
+    """Hosted Railway and Render sessions must never be sent over plain HTTP."""
+    return (is_railway_deployment() or os.environ.get('RENDER', '').lower() == 'true'
+            or (headers.get('X-Forwarded-Proto', '') or '').lower() == 'https')
+
+
+def background_workers_enabled() -> bool:
+    """Require an explicit Railway handover choice; preserve other hosts' behavior."""
+    if not is_railway_deployment():
+        return True
+    value = (os.environ.get('BACKGROUND_WORKERS_ENABLED') or '').strip().lower()
+    if value not in ('true', 'false'):
+        raise RuntimeError('Set BACKGROUND_WORKERS_ENABLED to true or false on Railway.')
+    return value == 'true'
+
+
 def validate_railway_deployment() -> None:
-    """Refuse ephemeral data or invalid account links before any DB access."""
+    """Refuse unsafe Railway configuration before any database access."""
     if not is_railway_deployment():
         return
     if not DATABASE_URL:
@@ -273,6 +289,38 @@ def validate_railway_deployment() -> None:
     explicit = (os.environ.get('APP_BASE_URL') or '').strip().rstrip('/')
     if not explicit or explicit != APP_BASE_URL or not is_public_https_url(explicit):
         raise RuntimeError('Set APP_BASE_URL to the public HTTPS Railway site root before deployment.')
+    background_workers_enabled()  # Require an explicit choice before any DB access.
+
+
+def verify_existing_railway_database() -> None:
+    """Refuse a database missing expected data before initialization writes.
+
+    The owner and core tables are necessary, but not sufficient, evidence of the
+    intended project. Operators must still check the supplied credentials.
+    """
+    if not is_railway_deployment():
+        return
+    message = ('Cannot verify the existing 70Scholar database; check the live '
+               'connection and project before retrying.')
+    try:
+        schema = pg_compat._schema(PG_SCHEMA)
+        tables = ('users', 'opportunities', 'slideshow_photos', 'cloud_object_links', 'storage_cleanup_queue')
+        sql = 'SELECT ' + ', '.join('to_regclass(%s) IS NOT NULL AS "' + t + '"' for t in tables)
+        with pg_compat._connect(DATABASE_URL) as conn:
+            conn.execute('SET TRANSACTION READ ONLY')
+            found = conn.execute(sql, tuple(schema + '.' + t for t in tables)).fetchone()
+            if not found or not all(found.get(t) for t in tables):
+                raise RuntimeError(message)
+            owner = conn.execute('SELECT EXISTS (SELECT 1 FROM "' + schema + '".users '
+                                 'WHERE lower(email)=lower(%s)) AS owner_exists',
+                                 (OWNER_ADMIN_EMAIL,)).fetchone()
+            if not owner or not owner.get('owner_exists'):
+                raise RuntimeError(message)
+    except RuntimeError:
+        raise
+    except Exception:
+        # Do not expose connection strings, passwords or table contents in logs.
+        raise RuntimeError(message) from None
 
 
 def google_test_allowlist():
@@ -3066,8 +3114,7 @@ class ScholarHandler(BaseHTTPRequestHandler):
             conn.execute("DELETE FROM sessions WHERE user_id=?", (row["user_id"],))
         return self.send_html(render_notice("Password reset", "Your password has been updated. Please log in with the new password."))
     def google_cookie(self, value='', *, clear=False):
-        secure = ('; Secure' if os.environ.get('RENDER', '').lower() == 'true' or
-                  self.headers.get('X-Forwarded-Proto','').lower() == 'https' else '')
+        secure = ('; Secure' if require_secure_cookie(self.headers) else '')
         age = 0 if clear else GOOGLE_FLOW_SECONDS
         return f'{GOOGLE_STATE_COOKIE}={value}; Path=/auth/google; HttpOnly; SameSite=Lax; Max-Age={age}{secure}'
 
@@ -3228,8 +3275,7 @@ class ScholarHandler(BaseHTTPRequestHandler):
                     conn.execute('INSERT INTO google_session_proofs(token_hash,subject) VALUES(?,?)',
                                  (hashed_token,identity['subject']))
                     conn.execute('UPDATE users SET last_active=? WHERE id=?', (now_iso(),uid))
-                    secure = ('; Secure' if os.environ.get('RENDER', '').lower() == 'true' or
-                              self.headers.get('X-Forwarded-Proto','').lower() == 'https' else '')
+                    secure = ('; Secure' if require_secure_cookie(self.headers) else '')
                     session_cookie = f'{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={14*24*60*60}{secure}'
         except DB_INTEGRITY_ERRORS:
             problem = 'The account changed during sign-in. Please try again or contact the owner.'
@@ -3246,8 +3292,7 @@ class ScholarHandler(BaseHTTPRequestHandler):
                 return self.send_html(render_auth('login','This account cannot sign in. Please try again.'),403)
             conn.execute('INSERT INTO sessions(token_hash,user_id,csrf,created_at,expires_at) VALUES(?,?,?,?,?)',(token_hash(token),row['id'],csrf,now_iso(),expires.isoformat(timespec='seconds')))
             conn.execute('UPDATE users SET last_active=? WHERE id=?',(now_iso(),row['id']))
-        secure = ('; Secure' if os.environ.get('RENDER', '').lower() == 'true' or
-                  self.headers.get('X-Forwarded-Proto','').lower() == 'https' else '')
+        secure = ('; Secure' if require_secure_cookie(self.headers) else '')
         self.redirect(location, {'Set-Cookie':f'{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={14*24*60*60}{secure}'})
 
     def handle_signup(self, form):
@@ -3956,9 +4001,13 @@ def main():
     # Do not touch the database or open a port if the private bucket is missing,
     # public, or unreachable. Hosted sites must not fall back to temporary files.
     CLOUD_STORAGE = configure_cloud_storage()
+    verify_existing_railway_database()
     init_db()
-    threading.Thread(target=auto_sync_worker, daemon=True).start()
-    if CLOUD_STORAGE is not None:
-        threading.Thread(target=storage_cleanup_worker, daemon=True).start()
+    if background_workers_enabled():
+        threading.Thread(target=auto_sync_worker, daemon=True).start()
+        if CLOUD_STORAGE is not None:
+            threading.Thread(target=storage_cleanup_worker, daemon=True).start()
+    else:
+        print('Railway background workers are disabled; enable them after the handover.', file=sys.stderr)
     httpd=ThreadingHTTPServer((HOST, PORT), ScholarHandler); print(f"70Scholar running at http://{HOST}:{PORT}", flush=True); httpd.serve_forever()
 if __name__ == "__main__": main()
